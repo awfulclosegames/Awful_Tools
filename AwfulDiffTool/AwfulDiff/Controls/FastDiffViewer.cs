@@ -9,6 +9,7 @@ using System.Windows.Controls;
 using System.Windows.Documents;
 using System.Windows.Input;
 using System.Windows.Media;
+using System.Windows.Media.Imaging;
 using AwfulDiff.Models;
 using AwfulDiff.Services;
 
@@ -196,6 +197,11 @@ public class FastDiffViewer : Control
     // Separate LRU for gutter text — it uses the SemiBold gutter typeface, which the
     // content cache's key doesn't distinguish, so the two must not share entries.
     private readonly LruFormattedTextCache _gutterCache = new(maxEntries: 4096);
+
+    // Hex per-byte Modified rows: one FormattedText per row with the per-slot class colours
+    // baked in as colour runs (see LruHexRowTextCache). Kept separate from the content cache
+    // because its key also carries the row's per-slot masks.
+    private readonly LruHexRowTextCache _hexRowCache = new(maxEntries: 8192);
 
     // Hex-view text tone variants: normal hex text is brightened slightly, 0x00 bytes are drawn
     // darker than their neighbours — so null runs read as clearly dimmer in every theme. Keyed
@@ -534,6 +540,11 @@ public class FastDiffViewer : Control
     private List<DiffBlock> _diffBlocks = new();
     private Rect _diffMapRect = Rect.Empty; // Hit region for diff map bar
     private bool _diffMapDirty;          // True when blocks need re-scanning
+    private int _diffMapStamp;           // Bumped on every real re-scan — keys the merged minimap brush
+    private ImageBrush? _mergedMapBrush; // Diff map rendered once per change, drawn as one brush per frame
+    private int _mergedMapStamp;         // _diffMapStamp captured when the brush was built
+    private int _mergedMapLines;         // Line count captured when the brush was built
+    private int _mergedMapHeight;        // Pixel height captured when the brush was built
     private int _lastScannedLineCount;   // Line count of last scan — detects stale data
     private bool _hasGapLines;           // Lines contain Gap rows (gap mode) — suppresses anchor markers
     private (int Slot, DiffStatus Status)? _anchorSlot; // Partner-gap highlight: row boundary where a gap would sit
@@ -660,6 +671,8 @@ public class FastDiffViewer : Control
         _fontScale = fontScale;
         _textCache.Clear();
         _gutterCache.Clear();
+        _hexRowCache.Clear();
+        _mergedMapBrush = null;
         CoerceTypefaces();
         InvalidateVisual();
     }
@@ -672,6 +685,7 @@ public class FastDiffViewer : Control
         _fontScale = fontScale;
         _textCache.Clear();
         _gutterCache.Clear();
+        _hexRowCache.Clear();
         CoerceTypefaces();
         InvalidateVisual();
     }
@@ -810,6 +824,109 @@ public class FastDiffViewer : Control
         dc.DrawText(ft, new Point(hTextX + col * _charAdvance, y + 2));
     }
 
+    // ── Hex per-byte row helpers ─────────────────────────────────────────────────
+
+    /// <summary>Per-slot change class of a per-byte Modified row: 0 none, 1 removed (A side),
+    /// 2 added (B side), 3 modified. Within one side a slot is at most one class.</summary>
+    private static int HexSlotClass(int removedMask, int addedMask, int modifiedMask, int slot)
+    {
+        int bit = 1 << slot;
+        if ((removedMask & bit) != 0) return 1;
+        if ((addedMask & bit) != 0) return 2;
+        if ((modifiedMask & bit) != 0) return 3;
+        return 0;
+    }
+
+    private Brush HexClassBrightBrush(int cls) => cls switch
+    {
+        1 => GetHexBrightBrush(_theme.FgRemoved),
+        2 => GetHexBrightBrush(_theme.FgAdded),
+        3 => GetHexBrightBrush(_theme.FgModified),
+        _ => GetHexBrightBrush(_theme.FgUnchanged),
+    };
+
+    private Brush HexClassDimBrush(int cls) => cls switch
+    {
+        1 => GetHexDimBrush(_theme.FgRemoved),
+        2 => GetHexDimBrush(_theme.FgAdded),
+        3 => GetHexDimBrush(_theme.FgModified),
+        _ => GetHexDimBrush(_theme.FgUnchanged),
+    };
+
+    private Brush HexClassBgBrush(int cls) => cls switch
+    {
+        1 => _theme.BgRemoved,
+        2 => _theme.BgAdded,
+        _ => _theme.BgModified,
+    };
+
+    /// <summary>
+    /// One FormattedText for a per-byte hex Modified row: brightened unchanged base foreground
+    /// with SetForegroundBrush colour runs over contiguous same-class slots (hex pair + the gap
+    /// between pairs, and the ascii section), and the same null-byte dim brush the plain hex pass
+    /// uses. The whole row is then a single DrawText instead of a base draw plus up to 64 small
+    /// per-slot re-draws. Cached per (row text, slot masks) — see LruHexRowTextCache.
+    /// </summary>
+    private FormattedText GetOrCreateHexPerByteRowText(string text, int removed, int added, int modified)
+    {
+        double fontSize = _theme.BaseFontSize * _fontScale;
+        return _hexRowCache.GetOrCreate(text, removed, added, modified, fontSize, () =>
+        {
+            var ft = new FormattedText(
+                text,
+                System.Globalization.CultureInfo.InvariantCulture,
+                FlowDirection.LeftToRight,
+                _contentTypeface!,
+                fontSize,
+                GetHexBrightBrush(_theme.FgUnchanged),
+                96.0)
+            {
+                MaxTextWidth = 10000 // Same as LruFormattedTextCache — h-scroll behaviour unchanged
+            };
+
+            int n = text.Length;
+            for (int c = 0; c < HexFormat.BytesPerLine;)
+            {
+                int cls = HexSlotClass(removed, added, modified, c);
+
+                // Slot foreground: class colour brightened; null bytes take the dim variant of
+                // the same class so they still recede exactly like in the plain hex pass.
+                var (hexCol, hexLen) = HexFormat.HexSlotColumns(c);
+                bool isNull = hexCol + hexLen <= n && text[hexCol] == '0' && text[hexCol + 1] == '0';
+                if (cls == 0 && !isNull) { c++; continue; } // base brush already paints this slot
+
+                Brush brush = isNull ? HexClassDimBrush(cls) : HexClassBrightBrush(cls);
+
+                // Grow the run over consecutive slots rendered in the same brush.
+                int runEnd = c + 1;
+                while (runEnd < HexFormat.BytesPerLine)
+                {
+                    int cls2 = HexSlotClass(removed, added, modified, runEnd);
+                    var (hc2, hl2) = HexFormat.HexSlotColumns(runEnd);
+                    bool null2 = hc2 + hl2 <= n && text[hc2] == '0' && text[hc2 + 1] == '0';
+                    if (cls2 == 0 && !null2) break;
+                    if ((null2 ? HexClassDimBrush(cls2) : HexClassBrightBrush(cls2)) != brush) break;
+                    runEnd++;
+                }
+
+                // Hex section: pair digits plus the gap between them — colouring gap blanks is invisible.
+                var (col0, _) = HexFormat.HexSlotColumns(c);
+                var (colEnd, lenEnd) = HexFormat.HexSlotColumns(runEnd - 1);
+                int hexCount = Math.Min(colEnd + lenEnd - col0, n - col0);
+                if (hexCount > 0) ft.SetForegroundBrush(brush, col0, hexCount);
+
+                // Ascii section: exactly one char per slot.
+                int asciiStart = HexFormat.AsciiColumn(c);
+                int asciiCount = Math.Min(runEnd - c, n - asciiStart);
+                if (asciiCount > 0) ft.SetForegroundBrush(brush, asciiStart, asciiCount);
+
+                c = runEnd;
+            }
+
+            return ft;
+        });
+    }
+
    private void CoerceTypefaces()
     {
         var defaultFamily = new FontFamily("Segoe UI");
@@ -930,6 +1047,7 @@ public class FastDiffViewer : Control
 
         _diffBlocks.Clear();
         _diffMapDirty = false;
+        _diffMapStamp++; // content of _diffBlocks changed — invalidate the merged minimap brush
         _hasGapLines = false;
 
         if (lineCount == 0) return;
@@ -998,41 +1116,49 @@ public class FastDiffViewer : Control
 
         int lineCount = Lines.Count;
 
-        // Map each diff block to a proportional position on the bar.
-        // Position by display index, not original line number: in gap mode, gap rows
-        // occupy their own rows, so gap regions are sized in proportion to the missing
-        // lines and the whole map stays exactly proportional to scroll position.
-        // (In non-gap mode display index == original line − 1, so this is unchanged.)
-        foreach (var block in _diffBlocks)
+        // Map diff blocks proportionally onto the bar (display index / total lines — in gap mode
+        // gap rows occupy their own rows so gap regions stay proportional to the missing lines;
+        // in non-gap mode display index == original line − 1). For dense diffs (hex per-byte can
+        // produce tens of thousands of blocks) the markers are rendered once into a tiny bitmap
+        // and drawn as a single brush, keeping the per-frame cost flat; the direct loop stays
+        // for sparse diffs and as fallback when the bitmap cannot be built.
+        if (BuildMergedDiffMapBrush(lineCount, (int)Math.Round(mapH)) is { } merged)
         {
-            double topRatio = block.StartLine / (double)lineCount;
-            double bottomRatio = (block.EndLine + 1) / (double)lineCount;
-
-            double markerTop = mapY + topRatio * mapH;
-            double markerBottom = mapY + bottomRatio * mapH;
-            double markerHeight = Math.Max(2, markerBottom - markerTop); // Minimum 2px visibility
-
-           Brush color = block.Resolved
-            ? _theme.DiffMapConflictResolved   // resolved-conflict winner rows — "decided" green
-            : block.Status switch
+            dc.DrawRectangle(merged, null, new Rect(mapX, mapY, mapW, mapH));
+        }
+        else
+        {
+            foreach (var block in _diffBlocks)
             {
-                DiffStatus.Added => _theme.DiffMapAdded,
-                DiffStatus.Removed => _theme.DiffMapRemoved,
-                DiffStatus.Modified => _theme.DiffMapModified,
-                DiffStatus.Gap => _theme.DiffMapGap,
-                DiffStatus.ChangeA => _theme.DiffMapChangeA,
-                DiffStatus.ChangeB => _theme.DiffMapChangeB,
-                DiffStatus.Conflict => _theme.DiffMapConflict,
-                _ => _theme.DiffMapDefault
-            };
+                double topRatio = block.StartLine / (double)lineCount;
+                double bottomRatio = (block.EndLine + 1) / (double)lineCount;
 
-            // Soft glow behind the marker (extends slightly beyond bar edges)
-            dc.DrawRectangle(color, null,
-                new Rect(mapX - 0.5, markerTop - 1, mapW + 1, markerHeight + 2));
+                double markerTop = mapY + topRatio * mapH;
+                double markerBottom = mapY + bottomRatio * mapH;
+                double markerHeight = Math.Max(2, markerBottom - markerTop); // Minimum 2px visibility
 
-            // Draw rounded marker filling the bar width
-            dc.DrawRoundedRectangle(color, null,
-                new Rect(mapX + 0.5, markerTop, mapW - 1, markerHeight), 1, 1);
+               Brush color = block.Resolved
+                ? _theme.DiffMapConflictResolved   // resolved-conflict winner rows — "decided" green
+                : block.Status switch
+                {
+                    DiffStatus.Added => _theme.DiffMapAdded,
+                    DiffStatus.Removed => _theme.DiffMapRemoved,
+                    DiffStatus.Modified => _theme.DiffMapModified,
+                    DiffStatus.Gap => _theme.DiffMapGap,
+                    DiffStatus.ChangeA => _theme.DiffMapChangeA,
+                    DiffStatus.ChangeB => _theme.DiffMapChangeB,
+                    DiffStatus.Conflict => _theme.DiffMapConflict,
+                    _ => _theme.DiffMapDefault
+                };
+
+                // Soft glow behind the marker (extends slightly beyond bar edges)
+                dc.DrawRectangle(color, null,
+                    new Rect(mapX - 0.5, markerTop - 1, mapW + 1, markerHeight + 2));
+
+                // Draw rounded marker filling the bar width
+                dc.DrawRoundedRectangle(color, null,
+                    new Rect(mapX + 0.5, markerTop, mapW - 1, markerHeight), 1, 1);
+            }
         }
 
         // Scroll position indicator — drawn AFTER the markers so they never cover it.
@@ -1052,6 +1178,82 @@ public class FastDiffViewer : Control
         dc.DrawEllipse(_theme.DiffMapScrollIndicator, null, indicatorCenter, mapW / 2 + 2, indicatorSize / 2 + 2);
         dc.DrawEllipse(_theme.BgPanel, null, indicatorCenter, mapW / 2 + 1, indicatorSize / 2 + 1);
         dc.DrawEllipse(_theme.DiffMapScrollIndicator, null, indicatorCenter, mapW / 2, indicatorSize / 2);
+    }
+
+    // ── Cross-pane anchor markers (gapless two-pane mode) ─────────────────────
+
+    /// <summary>
+    /// Renders the diff-map block markers into a small RenderTargetBitmap once per content
+    /// change (keyed by scan stamp / line count / pixel height) so the per-frame cost is a
+    /// single DrawRectangle. Returns null for sparse diffs (the direct loop is cheaper) or
+    /// when the bitmap cannot be built — the caller then falls back to drawing per block.
+    /// </summary>
+    private ImageBrush? BuildMergedDiffMapBrush(int lineCount, int pixelHeight)
+    {
+        // Sparse diffs don't justify a bitmap; pathological resize heights bail to the loop.
+        if (_diffBlocks.Count <= 256 || pixelHeight <= 0 || pixelHeight > 8192)
+            return null;
+
+        if (_mergedMapBrush != null &&
+            _mergedMapStamp == _diffMapStamp &&
+            _mergedMapLines == lineCount &&
+            _mergedMapHeight == pixelHeight)
+            return _mergedMapBrush;
+
+        int mapW = (int)(double)DiffMapWidth;
+
+        // Batch all blocks of one color class into a single geometry: recording
+        // thousands of individual draw commands into a DrawingContext costs ~0.1 ms
+        // each, which stalled first paint after a per-byte recompute by ~650 ms.
+        // One DrawGeometry per class keeps the build flat in block count. (The 1px
+        // rounded/glow framing of the direct loop is below visibility on a 16px bar.)
+        var byColor = new Dictionary<Brush, GeometryGroup>();
+        foreach (var block in _diffBlocks)
+        {
+            Brush color = block.Resolved
+                ? _theme.DiffMapConflictResolved   // resolved-conflict winner rows — "decided" green
+                : block.Status switch
+                {
+                    DiffStatus.Added => _theme.DiffMapAdded,
+                    DiffStatus.Removed => _theme.DiffMapRemoved,
+                    DiffStatus.Modified => _theme.DiffMapModified,
+                    DiffStatus.Gap => _theme.DiffMapGap,
+                    DiffStatus.ChangeA => _theme.DiffMapChangeA,
+                    DiffStatus.ChangeB => _theme.DiffMapChangeB,
+                    DiffStatus.Conflict => _theme.DiffMapConflict,
+                    _ => _theme.DiffMapDefault
+                };
+
+            double topRatio = block.StartLine / (double)lineCount;
+            double bottomRatio = (block.EndLine + 1) / (double)lineCount;
+            double markerHeight = Math.Max(2, (bottomRatio - topRatio) * pixelHeight); // min 2px visibility
+            double markerTop = topRatio * pixelHeight;
+
+            if (!byColor.TryGetValue(color, out var group))
+                byColor[color] = group = new GeometryGroup();
+            group.Children.Add(new RectangleGeometry(
+                new Rect(-0.5, markerTop - 1, mapW + 1, markerHeight + 2))); // 1px glow bleed, as in the direct loop
+        }
+
+        var visual = new DrawingVisual();
+        using (var vdc = visual.RenderOpen())
+        {
+            foreach (var (color, group) in byColor)
+                vdc.DrawGeometry(color, null, group);
+        }
+
+        var rtb = new RenderTargetBitmap(mapW, pixelHeight, 96, 96, PixelFormats.Pbgra32);
+        rtb.Render(visual);
+        rtb.Freeze();
+
+        var brush = new ImageBrush(rtb) { Stretch = Stretch.Fill };
+        brush.Freeze();
+
+        _mergedMapBrush = brush;
+        _mergedMapStamp = _diffMapStamp;
+        _mergedMapLines = lineCount;
+        _mergedMapHeight = pixelHeight;
+        return brush;
     }
 
     // ── Cross-pane anchor markers (gapless two-pane mode) ─────────────────────
@@ -1437,7 +1639,21 @@ public class FastDiffViewer : Control
                     // below from the un-brightened base) read as clearly dimmer than their neighbours.
                     Brush displayFg = _isHexView ? GetHexBrightBrush(rowFg) : rowFg;
 
-                    FormattedText formatted = _textCache.GetOrCreate(text, displayFg, _contentTypeface!, _textFormatting, _theme.BaseFontSize * _fontScale);
+                    FormattedText formatted;
+                    if (perByteHex)
+                    {
+                        // Per-Byte hex Modified row: one FormattedText with the class colours
+                        // (red removed / green added / yellow modified) and the null-byte dimming
+                        // baked in as colour runs. This replaces the base draw plus up to 64
+                        // per-slot overlay/re-draws — each of which built its own FormattedText
+                        // lookup and Substring — and keeps the row to a single DrawText.
+                        formatted = GetOrCreateHexPerByteRowText(
+                            text, line.HexRemovedSlots, line.HexAddedSlots, line.HexModifiedSlots);
+                    }
+                    else
+                    {
+                        formatted = _textCache.GetOrCreate(text, displayFg, _contentTypeface!, _textFormatting, _theme.BaseFontSize * _fontScale);
+                    }
 
                     // Track content width lazily during render — avoids measuring all lines upfront.
                     // When a wider line is discovered, schedule a re-render so the h-scrollbar adjusts.
@@ -1449,24 +1665,6 @@ public class FastDiffViewer : Control
 
                     dc.DrawText(formatted, new Point(hTextX, y + 2));
 
-                    // Per-Byte hex: re-draw each changed byte's hex pair + ascii char in its class
-                    // foreground (red removed / green added / yellow modified) on top of the base text.
-                    if (perByteHex)
-                    {
-                        for (int c = 0; c < HexFormat.BytesPerLine; c++)
-                        {
-                            Brush? spanBrush = null;
-                            if ((line.HexRemovedSlots & (1 << c)) != 0) spanBrush = GetHexBrightBrush(_theme.FgRemoved);
-                            else if ((line.HexAddedSlots & (1 << c)) != 0) spanBrush = GetHexBrightBrush(_theme.FgAdded);
-                            else if ((line.HexModifiedSlots & (1 << c)) != 0) spanBrush = GetHexBrightBrush(_theme.FgModified);
-                            if (spanBrush == null) continue;
-
-                            var (hexCol, hexLen) = HexFormat.HexSlotColumns(c);
-                            DrawSpan(dc, text, hexCol, hexLen, spanBrush, hTextX, y);
-                            DrawSpan(dc, text, HexFormat.AsciiColumn(c), 1, spanBrush, hTextX, y);
-                        }
-                    }
-
                     // ── Null-byte dimming (hex view) ───────────────────────────
                     // 0x00 bytes are re-drawn darker than every other value so runs of zeros
                     // recede in binary data. The pair "00" can only appear at an occupied slot's
@@ -1474,7 +1672,9 @@ public class FastDiffViewer : Control
                     // identifies null bytes without touching the row model. Dimming scales the
                     // slot's own foreground toward black — starting from the un-brightened base,
                     // so nulls land well below the brightened neighbours in every theme.
-                    if (_isHexView)
+                    // Per-byte Modified rows have their dimming baked into the row FormattedText
+                    // above, so this pass only covers the other hex rows.
+                    if (_isHexView && !perByteHex)
                     {
                         for (int c = 0; c < HexFormat.BytesPerLine; c++)
                         {
@@ -1482,17 +1682,7 @@ public class FastDiffViewer : Control
                             if (hexCol + hexLen > text.Length) break;
                             if (text[hexCol] != '0' || text[hexCol + 1] != '0') continue;
 
-                            // Dim whatever class colour this slot's text was drawn in: the per-byte
-                            // class fg on Modified rows, the row fg otherwise.
-                            Brush baseBrush = rowFg;
-                            if (perByteHex)
-                            {
-                                if ((line.HexRemovedSlots & (1 << c)) != 0) baseBrush = _theme.FgRemoved;
-                                else if ((line.HexAddedSlots & (1 << c)) != 0) baseBrush = _theme.FgAdded;
-                                else if ((line.HexModifiedSlots & (1 << c)) != 0) baseBrush = _theme.FgModified;
-                            }
-
-                            Brush dim = GetHexDimBrush(baseBrush);
+                            Brush dim = GetHexDimBrush(rowFg);
                             DrawSpan(dc, text, hexCol, hexLen, dim, hTextX, y);
                             DrawSpan(dc, text, HexFormat.AsciiColumn(c), 1, dim, hTextX, y);
                         }
@@ -1583,24 +1773,37 @@ public class FastDiffViewer : Control
                 // colour of its class: red = removed (A-side KDel), green = added (B-side KIns),
                 // yellow = modified (KX, both sides). Within one side a slot is at most one class
                 // (removed XOR modified on A, added XOR modified on B), so the first match wins.
+                // Contiguous same-class slots merge into one rect per section (like the gap-stripe
+                // runs): a modified *region* reads as one continuous band, and long diffs drop from
+                // up to 32 rects per row to a handful.
                 if (_hexPerByte && _isHexView && line.Status == DiffStatus.Modified)
                 {
                     double inset = 1;
-                    for (int c = 0; c < HexFormat.BytesPerLine; c++)
+                    int rem = line.HexRemovedSlots, add = line.HexAddedSlots, mod = line.HexModifiedSlots;
+                    for (int c = 0; c < HexFormat.BytesPerLine;)
                     {
-                        Brush? slotBrush = null;
-                        if ((line.HexRemovedSlots & (1 << c)) != 0) slotBrush = _theme.BgRemoved;
-                        else if ((line.HexAddedSlots & (1 << c)) != 0) slotBrush = _theme.BgAdded;
-                        else if ((line.HexModifiedSlots & (1 << c)) != 0) slotBrush = _theme.BgModified;
-                        if (slotBrush == null) continue;
+                        int cls = HexSlotClass(rem, add, mod, c);
+                        if (cls == 0) { c++; continue; }
 
-                        var (hexCol, hexLen) = HexFormat.HexSlotColumns(c);
-                        double hexX = hTextX + hexCol * _charAdvance;
+                        int runEnd = c + 1;
+                        while (runEnd < HexFormat.BytesPerLine && HexSlotClass(rem, add, mod, runEnd) == cls)
+                            runEnd++;
+
+                        Brush slotBrush = HexClassBgBrush(cls);
+
+                        var (col0, _) = HexFormat.HexSlotColumns(c);
+                        var (colEnd, lenEnd) = HexFormat.HexSlotColumns(runEnd - 1);
+                        double hexX = hTextX + col0 * _charAdvance;
+                        double hexW = (colEnd + lenEnd - col0) * _charAdvance + 2 * inset;
                         dc.DrawRectangle(slotBrush, null,
-                            new Rect(hexX - inset, y + inset, hexLen * _charAdvance + 2 * inset, LineHeight - 2 * inset));
+                            new Rect(hexX - inset, y + inset, hexW, LineHeight - 2 * inset));
+
                         double charX = hTextX + HexFormat.AsciiColumn(c) * _charAdvance;
+                        double charW = (runEnd - c) * _charAdvance + 2 * inset;
                         dc.DrawRectangle(slotBrush, null,
-                            new Rect(charX - inset, y + inset, _charAdvance + 2 * inset, LineHeight - 2 * inset));
+                            new Rect(charX - inset, y + inset, charW, LineHeight - 2 * inset));
+
+                        c = runEnd;
                     }
                 }
             }
@@ -3183,6 +3386,89 @@ internal sealed class LruFormattedTextCache
         while (_cache.Count >= _maxEntries)
         {
             var lru = _sentinel.Prev!; // list is non-empty here (count >= maxEntries > 0)
+            lru.Unlink();
+            _cache.Remove(lru.Key);
+        }
+
+        node = new Node { Key = key, Value = ft };
+        PushFront(node);
+        _cache[key] = node;
+        return ft;
+    }
+}
+
+/// <summary>
+/// LRU cache for per-byte hex row FormattedText (colour runs baked in). Keyed by the row
+/// text plus its per-slot class masks and font size — no per-lookup string allocations,
+/// because this lookup runs for every Modified hex row on every scroll frame.
+/// </summary>
+internal sealed class LruHexRowTextCache
+{
+    private sealed class Node
+    {
+        public (string text, int removed, int added, int modified, double fontSize) Key;
+        public FormattedText? Value;
+        public Node? Prev;
+        public Node? Next;
+
+        public void Unlink()
+        {
+            if (Prev != null) Prev.Next = Next;
+            if (Next != null) Next.Prev = Prev;
+        }
+    }
+
+    private readonly System.Collections.Generic.Dictionary<(string text, int removed, int added, int modified, double fontSize), Node> _cache = new();
+
+    // Circular list sentinel: _sentinel.Next is the most-recently-used node,
+    // _sentinel.Prev is the least-recently-used (evicted first).
+    private readonly Node _sentinel = new();
+
+    private readonly int _maxEntries;
+
+    public LruHexRowTextCache(int maxEntries)
+    {
+        _maxEntries = maxEntries;
+        _sentinel.Prev = _sentinel;
+        _sentinel.Next = _sentinel;
+    }
+
+    public void Clear()
+    {
+        _cache.Clear();
+        _sentinel.Prev = _sentinel;
+        _sentinel.Next = _sentinel;
+    }
+
+    private void PushFront(Node node)
+    {
+        var head = _sentinel.Next!;
+        node.Prev = _sentinel;
+        node.Next = head;
+        head.Prev = node;
+        _sentinel.Next = node;
+    }
+
+    public FormattedText GetOrCreate(
+        string text, int removed, int added, int modified, double fontSize,
+        Func<FormattedText> factory)
+    {
+        var key = (text, removed, added, modified, fontSize);
+
+        // Fast path: hit — promote to most-recently-used, O(1) pointer surgery
+        if (_cache.TryGetValue(key, out var node))
+        {
+            node.Unlink();
+            PushFront(node);
+            return node.Value!;
+        }
+
+        var ft = factory();
+
+        // Evict least-recently-used entries if at capacity — tail is O(1) via sentinel
+        while (_cache.Count >= _maxEntries)
+        {
+            var lru = _sentinel.Prev!;
             lru.Unlink();
             _cache.Remove(lru.Key);
         }

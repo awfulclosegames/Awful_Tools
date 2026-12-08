@@ -14,8 +14,11 @@
   </ItemGroup>
 
   <!-- Publish the app (README canonical command) before compiling the package so the
-       File Source below always points at a fresh single-file release build. -->
-  <Target Name="PublishApp" BeforeTargets="Build">
+       File Source below always points at a fresh single-file build.
+       NOTE: hook BeforeBuild, not Build — a BeforeTargets="Build" hook is silently
+       ignored in the WixToolset.Sdk target chain (verified empirically), while
+       BeforeBuild (first entry of BuildDependsOn) fires reliably. -->
+  <Target Name="PublishApp" BeforeTargets="BeforeBuild">
     <Exec Command="dotnet publish &quot;$(MSBuildThisFileDirectory)..\AwfulDiff.csproj&quot; --configuration $(Configuration) --self-contained -r win-x64 -p:PublishSingleFile=true -p:IncludeNativeLibrariesForSelfExtract=true" />
   </Target>
 

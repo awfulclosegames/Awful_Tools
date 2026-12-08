@@ -1,0 +1,75 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <title>DoctorMarkdown test harness</title>
+  </head>
+  <body>
+    <div id="root"></div>
+    <script>
+      // Document windows get window.__DOC__ injected by Rust; the harness does it
+      // here. Content chosen to exercise: headings, inline formatting, lists.
+      // ?code=1 swaps in a document with a fenced code block instead;
+      // ?list=1 a tight three-item bullet list (for Tab/Shift+Tab tests);
+      // ?task=1 a task list (for the Enter-continues-list tests);
+      // ?toc=1 a tall, multi-level document (for the outline pane tests);
+      // ?reload=1 a document WITH a path plus a fake disk (served by the
+      // tauri-core mock from window.__MOCK_DISK__) for the reload tests;
+      // ?table=1 a GFM table (for the Tab-between-cells tests).
+      const params = new URLSearchParams(location.search);
+      if (params.has("reload")) {
+        window.__MOCK_DISK__ = { "C:\\fake\\doc.md": "reloaded from disk" };
+        window.__DOC__ = { name: "Fake.md", path: "C:\\fake\\doc.md", content: "start" };
+      } else {
+      let content;
+      if (params.has("empty")) content = "";
+      else if (params.has("task"))
+        content = "# Title\n\n- [ ] one\n- [ ] two\n";
+      else if (params.has("code"))
+        content =
+          "# Title\n" +
+          "\n" +
+          "Some **bold** text and plain words.\n" +
+          "\n" +
+          "```\nsome code\n```\n";
+      else if (params.has("list"))
+        content = "# Title\n\n- one\n- two\n- three\n";
+      else if (params.has("table"))
+        content =
+          "# Table doc\n\n" +
+          "| Name | Qty |\n" +
+          "| --- | --- |\n" +
+          "| apple | 3 |\n" +
+          "| pear | 5 |\n";
+      else if (params.has("toc"))
+        content =
+          "# Title\n\n" +
+          "Intro paragraph.\n\n" +
+          "## Alpha\n\n" +
+          "Alpha body.\n\n" +
+          "### Deep\n\n" +
+          "Deep body.\n\n" +
+          // Filler above and below Beta/Zeta so those headings can be
+          // scrolled to the top of the pane (outline-jump tests).
+          Array.from({ length: 40 }, (_, i) => `Filler paragraph number ${i + 1} to make the document tall.`).join("\n\n") +
+          "\n\n## Beta\n\n" +
+          "Beta body.\n\n" +
+          "## Zeta\n\n" +
+          "Zeta body.\n\n" +
+          Array.from({ length: 40 }, (_, i) => `Trailing filler paragraph number ${i + 1}.`).join("\n\n") +
+          "\n";
+      else
+        content =
+          "# Title\n" +
+          "\n" +
+          "Some **bold** text and plain words.\n" +
+          "\n" +
+          "Bullet here\n" +
+          "\n" +
+          "Numbered here\n";
+      window.__DOC__ = { name: "Harness.md", content };
+      }
+    </script>
+    <script type="module" src="/src/main.js"></script>
+  </body>
+</html>

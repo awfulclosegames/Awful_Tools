@@ -1,0 +1,1 @@
+{"default":{"identifier":"default","description":"Default capability for the home window and all document windows","local":true,"windows":["main","doc-*"],"permissions":["core:default","dialog:default","core:window:allow-set-title","core:window:allow-set-size","core:window:allow-close","core:window:allow-destroy"]}}

@@ -36,6 +36,69 @@
     <Window.Resources>
         <BooleanToVisibilityConverter x:Key="BoolToVis"/>
 
+        <!-- CRT scanlines: 1px line every 4px, same tile as the text-diff overlay.
+             Consumed by the shared CrtOverlayStyle below. -->
+        <DrawingBrush x:Key="CrtScanlineBrush"
+                      TileMode="Tile"
+                      Viewport="0,0,1,4"
+                      ViewportUnits="Absolute"
+                      Stretch="None">
+            <DrawingBrush.Drawing>
+                <GeometryDrawing Brush="#1800E5FF" Geometry="M0,0 L1,0 L1,1 L0,1 Z"/>
+            </DrawingBrush.Drawing>
+        </DrawingBrush>
+
+        <!-- CRT result-overlay chrome, shared by the "identical" and "paths changed"
+             overlays: dark phosphor backdrop + scanlines + vignette bands, with the
+             overlay content presented on top. Mirrors the backdrop of the text-diff
+             "FILES ARE IDENTICAL" banner (FastDiffViewer.DrawNoDifferencesOverlay),
+             so both windows age together if the CRT look is ever retuned. -->
+        <Style x:Key="CrtOverlayStyle" TargetType="ContentControl">
+            <Setter Property="Background" Value="#E0080C14"/>
+            <Setter Property="Template">
+                <Setter.Value>
+                    <ControlTemplate TargetType="ContentControl">
+                        <Grid Background="{TemplateBinding Background}">
+                            <Rectangle Fill="{StaticResource CrtScanlineBrush}"/>
+                            <!-- Vignette bands (darker top/bottom edges) -->
+                            <Rectangle VerticalAlignment="Top" Height="40" Fill="#60000000"/>
+                            <Rectangle VerticalAlignment="Bottom" Height="40" Fill="#60000000"/>
+                            <ContentPresenter/>
+                        </Grid>
+                    </ControlTemplate>
+                </Setter.Value>
+            </Setter>
+        </Style>
+
+        <!-- Overlay headline: bright phosphor green; bloom approximated with a
+             zero-depth drop shadow (same recipe as the text-diff banner). -->
+        <Style x:Key="CrtTitleTextStyle" TargetType="TextBlock">
+            <Setter Property="FontFamily" Value="Segoe UI"/>
+            <Setter Property="FontWeight" Value="SemiBold"/>
+            <Setter Property="FontSize" Value="28"/>
+            <Setter Property="Foreground" Value="#FF80FFD0"/>
+            <Setter Property="HorizontalAlignment" Value="Center"/>
+            <Setter Property="Effect">
+                <Setter.Value>
+                    <DropShadowEffect Color="#60FFB0" BlurRadius="12" ShadowDepth="0" Opacity="0.55"/>
+                </Setter.Value>
+            </Setter>
+        </Style>
+
+        <!-- Overlay sub-line: dimmer phosphor green, softer bloom -->
+        <Style x:Key="CrtSubtitleTextStyle" TargetType="TextBlock">
+            <Setter Property="FontFamily" Value="Consolas"/>
+            <Setter Property="FontSize" Value="13"/>
+            <Setter Property="Foreground" Value="#FF40CC8A"/>
+            <Setter Property="HorizontalAlignment" Value="Center"/>
+            <Setter Property="Margin" Value="0,8,0,0"/>
+            <Setter Property="Effect">
+                <Setter.Value>
+                    <DropShadowEffect Color="#60FFB0" BlurRadius="6" ShadowDepth="0" Opacity="0.35"/>
+                </Setter.Value>
+            </Setter>
+        </Style>
+
         <!-- Path input boxes (window-local; DynamicResource brushes survive theme swaps) -->
         <Style x:Key="PathBoxStyle" TargetType="TextBox">
             <Setter Property="FontFamily" Value="Consolas"/>
@@ -270,13 +333,67 @@
                       ItemTemplate="{StaticResource DirEntryTemplate}"
                       MouseDoubleClick="Tree_MouseDoubleClick"/>
 
-            <!-- Shown only after a completed compare with nothing visible -->
-            <TextBlock Text="No differences found — the directories are identical"
-                       Foreground="{DynamicResource TextDim}"
-                       FontSize="14"
-                       HorizontalAlignment="Center"
-                       VerticalAlignment="Center"
-                       Visibility="{Binding IsResultEmpty, Converter={StaticResource BoolToVis}}"/>
+            <!-- Identical result: full CRT treatment (backdrop/scanlines/vignette from
+                 CrtOverlayStyle + HUD brackets + glowing text), mirroring the text-diff
+                 "FILES ARE IDENTICAL" banner (FastDiffViewer.DrawNoDifferencesOverlay).
+                 The bracket panel is wider than the PATHS CHANGED one to fit the longer
+                 headline. Shown only after a completed compare with nothing visible. -->
+            <ContentControl Style="{StaticResource CrtOverlayStyle}"
+                            Visibility="{Binding IsResultEmpty, Converter={StaticResource BoolToVis}}">
+                <Grid>
+                    <!-- HUD panel: corner brackets, dashed edges, status dot (520×90 panel
+                         centred in a 560×110 canvas so the dot fits outside the left edge) -->
+                    <Canvas Width="560" Height="110"
+                            HorizontalAlignment="Center" VerticalAlignment="Center">
+                        <Path Stroke="#FF60FFB0" StrokeThickness="3" Data="M 20,28 L 20,10 L 38,10"/>
+                        <Path Stroke="#FF60FFB0" StrokeThickness="3" Data="M 522,10 L 540,10 L 540,28"/>
+                        <Path Stroke="#FF60FFB0" StrokeThickness="3" Data="M 20,82 L 20,100 L 38,100"/>
+                        <Path Stroke="#FF60FFB0" StrokeThickness="3" Data="M 522,100 L 540,100 L 540,82"/>
+                        <Line X1="38" Y1="10" X2="522" Y2="10" Stroke="#3060FFB0" StrokeThickness="1" StrokeDashArray="5 7"/>
+                        <Line X1="38" Y1="100" X2="522" Y2="100" Stroke="#3060FFB0" StrokeThickness="1" StrokeDashArray="5 7"/>
+                        <Line X1="20" Y1="28" X2="20" Y2="82" Stroke="#3060FFB0" StrokeThickness="1" StrokeDashArray="5 7"/>
+                        <Line X1="540" Y1="28" X2="540" Y2="82" Stroke="#3060FFB0" StrokeThickness="1" StrokeDashArray="5 7"/>
+                        <!-- Status dot with glow -->
+                        <Ellipse Canvas.Left="3" Canvas.Top="8" Width="14" Height="14" Fill="#4060FFB0"/>
+                        <Ellipse Canvas.Left="6" Canvas.Top="11" Width="8" Height="8" Fill="#FF60FFB0"/>
+                    </Canvas>
+
+                    <StackPanel HorizontalAlignment="Center" VerticalAlignment="Center">
+                        <TextBlock Text="DIRECTORIES ARE IDENTICAL" Style="{StaticResource CrtTitleTextStyle}"/>
+                        <TextBlock Text="No differences found between the two directories" Style="{StaticResource CrtSubtitleTextStyle}"/>
+                    </StackPanel>
+                </Grid>
+            </ContentControl>
+
+            <!-- Path-changed prompt: same shared CRT chrome as the identical overlay
+                 (CrtOverlayStyle + Crt*TextStyle). Shown whenever a path changed and no
+                 compare has run since; the tree is empty behind it. -->
+            <ContentControl Style="{StaticResource CrtOverlayStyle}"
+                            Visibility="{Binding RequiresCompare, Converter={StaticResource BoolToVis}}">
+                <Grid>
+                    <!-- HUD panel: corner brackets, dashed edges, status dot (400×90 panel,
+                         centred in a 440×110 canvas so the dot fits outside the left edge) -->
+                    <Canvas Width="440" Height="110"
+                            HorizontalAlignment="Center" VerticalAlignment="Center">
+                        <Path Stroke="#FF60FFB0" StrokeThickness="3" Data="M 20,28 L 20,10 L 38,10"/>
+                        <Path Stroke="#FF60FFB0" StrokeThickness="3" Data="M 402,10 L 420,10 L 420,28"/>
+                        <Path Stroke="#FF60FFB0" StrokeThickness="3" Data="M 20,82 L 20,100 L 38,100"/>
+                        <Path Stroke="#FF60FFB0" StrokeThickness="3" Data="M 402,100 L 420,100 L 420,82"/>
+                        <Line X1="38" Y1="10" X2="402" Y2="10" Stroke="#3060FFB0" StrokeThickness="1" StrokeDashArray="5 7"/>
+                        <Line X1="38" Y1="100" X2="402" Y2="100" Stroke="#3060FFB0" StrokeThickness="1" StrokeDashArray="5 7"/>
+                        <Line X1="20" Y1="28" X2="20" Y2="82" Stroke="#3060FFB0" StrokeThickness="1" StrokeDashArray="5 7"/>
+                        <Line X1="420" Y1="28" X2="420" Y2="82" Stroke="#3060FFB0" StrokeThickness="1" StrokeDashArray="5 7"/>
+                        <!-- Status dot with glow -->
+                        <Ellipse Canvas.Left="3" Canvas.Top="8" Width="14" Height="14" Fill="#4060FFB0"/>
+                        <Ellipse Canvas.Left="6" Canvas.Top="11" Width="8" Height="8" Fill="#FF60FFB0"/>
+                    </Canvas>
+
+                    <StackPanel HorizontalAlignment="Center" VerticalAlignment="Center">
+                        <TextBlock Text="PATHS CHANGED" Style="{StaticResource CrtTitleTextStyle}"/>
+                        <TextBlock Text="Press [▣] Compare to refresh the diff tree" Style="{StaticResource CrtSubtitleTextStyle}"/>
+                    </StackPanel>
+                </Grid>
+            </ContentControl>
         </Grid>
 
         <!-- ===== STATUS BAR ===== -->

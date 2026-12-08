@@ -1,0 +1,16 @@
+<?xml version="1.0" encoding="utf-8"?>
+<WixLocalization Culture="en-US" xmlns="http://wixtoolset.org/schemas/v4/wxl">
+  <!-- Overrides the WixUI_InstallDir welcome dialog description so the user can see
+       which version of AwfulDiff the installer is about to install. Every string in
+       WixToolset.UI.wixext is Overridable="yes", so a string with the same Id in a
+       .wxl file picked up by the build (wix.props globs **/*.wxl as EmbeddedResource)
+       replaces the extension default. [ProductVersion] is resolved by Windows
+       Installer when the dialog is shown and always equals the Package Version in
+       AwfulDiff.wxs (kept in step with <Version> in ..\AwfulDiff.csproj).
+
+       The version is inlined in the sentence on purpose: MSI Text controls only
+       honor {\style} tags at the very start of the string (ICE31/WIX1076 warns
+       otherwise and the tag renders literally), and they do not support explicit
+       line breaks — text wraps automatically within the control. -->
+  <String Id="WelcomeDlgDescription" Value="The Setup Wizard will install version [ProductVersion] of [ProductName] on your computer. Click Next to continue or Cancel to exit the Setup Wizard." />
+</WixLocalization>

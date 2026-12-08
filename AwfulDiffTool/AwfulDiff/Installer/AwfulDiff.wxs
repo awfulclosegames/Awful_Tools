@@ -1,7 +1,28 @@
 ﻿<?xml version="1.0" encoding="utf-8"?>
 <Wix xmlns="http://wixtoolset.org/schemas/v4/wxs"
      xmlns:ui="http://wixtoolset.org/schemas/v4/wxs/ui">
-  <Package Id="ActionLizard.AwfulDiff" Name="AwfulDiff" Manufacturer="ActionLizard" Version="1.0.0" UpgradeCode="EF079EA1-B4BA-4655-BA27-4D7B0A739D50">
+  <!-- Package identity.
+       - UpgradeCode is pinned to the historically installed value so machines that
+         already have AwfulDiff installed — under ANY ProductCode — are still found
+         by FindRelatedProducts, which is what lets the default MajorUpgrade rule
+         (FindRelatedProducts + RemoveExistingProducts) remove the previous install
+         on a version upgrade and keep a single "Installed apps" entry.
+       - ProductCode is deliberately NOT pinned. Windows Installer identifies a
+         product by ProductCode; if every build shared one fixed ProductCode, then
+         /i'ing a new build over an existing install would make the engine find the
+         already-registered product, enter maintenance mode, notice the PackageCode
+         changed, and abort with error 1638 ("Another version of this product is
+         already installed") during CONFIGURATION — before RemoveExistingProducts,
+         the upgrade action, can run. Letting WiX mint a fresh ProductCode per build
+         makes each build a distinct product, so the new package installs cleanly and
+         the upgrade rule removes the older one. (Side effect: a Debug and a Release
+         MSI of the SAME version are separate products and can coexist; only ship one
+         configuration per machine.)
+       - Version must be bumped in step with <Version> in ..\AwfulDiff.csproj for every
+         release: RemoveExistingProducts only replaces an older install when the new
+         MSI's version is strictly higher. -->
+  <Package Id="ActionLizard.AwfulDiff" Name="AwfulDiff" Manufacturer="ActionLizard" Version="1.0.3"
+           UpgradeCode="EF079EA1-B4BA-4655-BA27-4D7B0A739D50">
     <!-- Embed the cabinet so the MSI is a single self-contained file. -->
     <MediaTemplate EmbedCab="yes" />
 
@@ -21,7 +42,10 @@
     <StandardDirectory Id="ProgramFiles64Folder">
       <Directory Id="INSTALLFOLDER" Name="AwfulDiff">
         <Component Id="AppExecutable" Bitness="always64">
-          <File Source="..\bin\Release\net9.0-windows\win-x64\publish\AwfulDiff.exe" />
+          <!-- Follow the build configuration: WiX receives -d Configuration=<cfg> from
+               wix.targets, so a Debug installer build packages the Debug publish and
+               Release packages Release — never a stale binary from the other config. -->
+          <File Source="..\bin\$(var.Configuration)\net9.0-windows\win-x64\publish\AwfulDiff.exe" />
         </Component>
       </Directory>
     </StandardDirectory>

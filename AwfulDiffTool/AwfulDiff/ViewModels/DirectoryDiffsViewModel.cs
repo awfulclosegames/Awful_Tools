@@ -28,13 +28,60 @@ public class DirectoryDiffsViewModel : INotifyPropertyChanged
     /// <summary>Full tree from the last Compare — FilterTree re-runs against this on toggle changes.</summary>
     private List<DirEntry>? _fullRoot;
 
+    /// <summary>Bumped whenever the displayed comparison is invalidated; a background compare whose
+    /// captured generation no longer matches is stale and its result is discarded on completion.</summary>
+    private int _compareGeneration;
+
     // ── Paths ───────────────────────────────────────────────────────────────────
 
+    // Every path change (typing, browse, drop, swap) invalidates the displayed comparison:
+    // the tree is cleared and the "ready to compare" overlay shows until Compare runs again.
+    // The auto-compare flows (constructor, drag-drop, swap) call Compare synchronously right
+    // after setting the paths, which clears the flag before anything renders — no flash.
     private string _leftPath = "";
-    public string LeftPath { get => _leftPath; set => SetProperty(ref _leftPath, value); }
+    public string LeftPath
+    {
+        get => _leftPath;
+        set
+        {
+            if (_leftPath == value) return;
+            _leftPath = value;
+            OnPropertyChanged(nameof(LeftPath));
+            InvalidateComparison();
+        }
+    }
 
     private string _rightPath = "";
-    public string RightPath { get => _rightPath; set => SetProperty(ref _rightPath, value); }
+    public string RightPath
+    {
+        get => _rightPath;
+        set
+        {
+            if (_rightPath == value) return;
+            _rightPath = value;
+            OnPropertyChanged(nameof(RightPath));
+            InvalidateComparison();
+        }
+    }
+
+    /// <summary>
+    /// Called whenever either path changes: the displayed tree no longer corresponds to the paths
+    /// in the boxes, so drop the result, cancel any in-flight compare (generation bump), and show
+    /// the "press Compare" overlay. The auto-comparing flows (constructor, drag-drop, swap) set the
+    /// paths and then call Compare synchronously, which clears the flag before anything renders.
+    /// </summary>
+    private void InvalidateComparison()
+    {
+        _compareGeneration++;
+        IsComparing = false;
+        _fullRoot = null;
+        RootItems = new List<DirEntry>();
+        IsResultEmpty = false;
+        RequiresCompare = true;
+        StatusText = "";
+        WarningCount = 0;
+        WarningsText = "";
+    }
 
     // ── Show-unchanged toggles (persisted immediately) ──────────────────────────
 
@@ -86,6 +133,12 @@ public class DirectoryDiffsViewModel : INotifyPropertyChanged
     /// <summary>True only after a completed compare produced an empty visible tree.</summary>
     private bool _isResultEmpty;
     public bool IsResultEmpty { get => _isResultEmpty; private set => SetProperty(ref _isResultEmpty, value); }
+
+    /// <summary>True while the tree is blank because a path changed and no compare has run since —
+    /// the overlay prompts the user to trigger the compare. Defaults to true so a freshly opened
+    /// window with unusable paths still shows the prompt; cleared when a compare actually starts.</summary>
+    private bool _requiresCompare = true;
+    public bool RequiresCompare { get => _requiresCompare; private set => SetProperty(ref _requiresCompare, value); }
 
     private string _statusText = "";
     public string StatusText { get => _statusText; private set => SetProperty(ref _statusText, value); }
@@ -143,7 +196,9 @@ public class DirectoryDiffsViewModel : INotifyPropertyChanged
 
         RecordRecentDirs(LeftPath, RightPath);
 
+        int gen = _compareGeneration;
         IsComparing = true;
+        RequiresCompare = false;
         IsResultEmpty = false;
         StatusText = $"Comparing {LeftPath} … {RightPath}";
 
@@ -151,20 +206,20 @@ public class DirectoryDiffsViewModel : INotifyPropertyChanged
         Task.Run(() => DirectoryDiff.Compare(left, right))
             .ContinueWith(t =>
             {
-                if (t.IsFaulted)
+                Application.Current?.Dispatcher.Invoke(() =>
                 {
-                    Application.Current?.Dispatcher.Invoke(() =>
+                    // A path changed while this compare was running — the result is stale.
+                    if (gen != _compareGeneration) return;
+
+                    if (t.IsFaulted)
                     {
                         IsComparing = false;
                         StatusText = "Comparison failed: " + (t.Exception?.GetBaseException().Message ?? "unknown error");
-                    });
-                    return;
-                }
+                        return;
+                    }
 
-                var result = t.Result;
-                _fullRoot = result.RootEntries;
-                Application.Current?.Dispatcher.Invoke(() =>
-                {
+                    var result = t.Result;
+                    _fullRoot = result.RootEntries;
                     ApplyFilter();
                     StatusText = $"{result.FilesCompared} files · {result.IdenticalFiles} identical · " +
                                  $"{result.DifferentFiles} different · {result.OnlyInLeftFiles} only in left · " +

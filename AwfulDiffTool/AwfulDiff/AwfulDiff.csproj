@@ -12,8 +12,8 @@
     <ImplicitUsings>enable</ImplicitUsings>
     <!-- App version — flows into the exe's assembly/file version metadata and is shown in the
          main window title bar (MainWindow reads it from the assembly at startup). -->
-    <Version>1.0.1</Version>
-    <!-- Keep the product version clean ("1.0.1") instead of the SDK appending +<git commit>. -->
+    <Version>1.0.3</Version>
+    <!-- Keep the product version clean ("1.0.3") instead of the SDK appending +<git commit>. -->
     <IncludeSourceRevisionInInformationalVersion>false</IncludeSourceRevisionInInformationalVersion>
     <ApplicationManifest>app.manifest</ApplicationManifest>
     <!-- App icon (Explorer / taskbar / Alt-Tab). Windows use WindowStyle="None" custom chrome,

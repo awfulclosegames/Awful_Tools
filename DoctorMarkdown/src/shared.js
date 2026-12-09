@@ -47,6 +47,24 @@ export function initialTocVisible() {
   return true; // shown by default
 }
 
+// ---- Remembered outline-sidebar width (shared across windows) ----
+// The pane is resizable via its right-edge handle; long, deeply indented
+// headings need more room than the 220px default.
+export const TOC_MIN_PX = 150;
+export const TOC_MAX_PX = 600;
+
+export function saveTocWidth(px) {
+  try { localStorage.setItem("dm-toc-width", String(Math.round(px))); } catch (_) {}
+}
+
+export function initialTocWidth() {
+  try {
+    const w = parseInt(localStorage.getItem("dm-toc-width"), 10);
+    if (Number.isFinite(w) && w >= TOC_MIN_PX && w <= TOC_MAX_PX) return w;
+  } catch (_) {}
+  return 220; // matches the .pane.toc default in styles.css
+}
+
 export function toast(message, kind = "info") {
   let host = document.querySelector(".toast-host");
   if (!host) {
@@ -117,6 +135,59 @@ export function addRecent({ name, path }) {
   const list = getRecents().filter((r) => r.path !== path);
   list.unshift({ name, path, t: Date.now() });
   try { localStorage.setItem(RECENT_KEY, JSON.stringify(list.slice(0, 8))); } catch (_) {}
+}
+
+export function removeRecent(path) {
+  try {
+    const list = getRecents().filter((r) => r.path !== path);
+    localStorage.setItem(RECENT_KEY, JSON.stringify(list));
+  } catch (_) {}
+}
+
+// ---- Context menu (shared across windows) ----
+// Used by the doc window's source pane and the home window's recent list.
+// DOM contract the tests rely on: #ctxmenu > button.ctx-item (with
+// .disabled when the item can't run). `items` is a list of
+// { label, fn, disabled? }; fn only runs for enabled items.
+let ctxMenu = null;
+
+const ctxCloseOnKey = (e) => { if (e.key === "Escape") closeContextMenu(); };
+const ctxCloseOnAway = (e) => { if (ctxMenu && !ctxMenu.contains(e.target)) closeContextMenu(); };
+const ctxCloseOnScroll = () => closeContextMenu();
+
+export function closeContextMenu() {
+  if (!ctxMenu) return;
+  ctxMenu.remove();
+  ctxMenu = null;
+  window.removeEventListener("keydown", ctxCloseOnKey, true);
+  document.removeEventListener("pointerdown", ctxCloseOnAway, true);
+  window.removeEventListener("scroll", ctxCloseOnScroll, true);
+}
+
+export function openContextMenu(x, y, items) {
+  closeContextMenu();
+  const menu = document.createElement("div");
+  menu.id = "ctxmenu";
+  for (const it of items) {
+    const b = document.createElement("button");
+    b.type = "button";
+    b.className = it.disabled ? "ctx-item disabled" : "ctx-item";
+    b.textContent = it.label;
+    b.addEventListener("click", () => {
+      closeContextMenu();
+      if (!it.disabled) it.fn();
+    });
+    menu.appendChild(b);
+  }
+  document.body.appendChild(menu);
+  ctxMenu = menu;
+  // Keep the menu fully inside the viewport.
+  const r = menu.getBoundingClientRect();
+  menu.style.left = `${Math.max(4, Math.min(x, window.innerWidth - r.width - 4))}px`;
+  menu.style.top = `${Math.max(4, Math.min(y, window.innerHeight - r.height - 4))}px`;
+  window.addEventListener("keydown", ctxCloseOnKey, true);
+  document.addEventListener("pointerdown", ctxCloseOnAway, true);
+  window.addEventListener("scroll", ctxCloseOnScroll, true);
 }
 
 // ---- Drag & drop of files from the OS ----

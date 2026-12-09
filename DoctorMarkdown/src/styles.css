@@ -107,6 +107,30 @@ body {
 
 .tb-spacer { flex: 1; min-width: 8px; }
 
+/* Authoring area (bold → table): inline by default; collapses into a "Format"
+   dropdown panel when the window is too narrow (see syncToolbarOverflow in
+   doc.js, which toggles .collapsed / .fmt-open on the toolbar). */
+.tb-fmt-area { display: flex; align-items: center; gap: 6px; flex: none; }
+
+#btnFormat { display: none; }
+.toolbar.collapsed #btnFormat { display: inline-flex; }
+.toolbar.collapsed .tb-fmt-area { display: none; }
+.toolbar.collapsed.fmt-open .tb-fmt-area {
+  display: flex;
+  flex-wrap: wrap;
+  row-gap: 6px;
+  position: fixed;
+  max-width: calc(100vw - 24px);
+  max-height: 60vh;
+  overflow-y: auto;
+  padding: 8px;
+  background: var(--bg-raise);
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  box-shadow: var(--shadow);
+  z-index: 120; /* same layer as #ctxmenu */
+}
+
 .btn {
   appearance: none;
   border: 1px solid transparent;
@@ -129,6 +153,9 @@ body {
 }
 .btn:hover { background: var(--hover); }
 .btn:active { transform: scale(0.95); }
+.btn:disabled { opacity: 0.4; cursor: default; }
+.btn:disabled:hover { background: transparent; }
+.btn:disabled:active { transform: none; }
 .btn svg { width: 16px; height: 16px; stroke: currentColor; fill: none; stroke-width: 2; stroke-linecap: round; stroke-linejoin: round; flex: none; }
 .btn .glyph { font-size: 13px; line-height: 1; }
 .btn .mono { font-family: var(--font-mono); font-size: 11px; letter-spacing: -0.5px; }
@@ -225,6 +252,12 @@ body {
   border-right: 1px solid var(--border-soft);
 }
 .panes.mode-rendered:not(.toc-hidden) .pane.toc { display: flex; }
+
+/* Drag handle on the outline's right edge, for resizing the pane. Hidden
+   except in Rendered view with the outline visible; the show-rule outranks
+   the generic ".panes.mode-rendered .divider" hide rule below. */
+.toc-divider { display: none; }
+.panes.mode-rendered:not(.toc-hidden) .toc-divider { display: block; }
 
 .toc-scroll { flex: 1; overflow-y: auto; min-height: 0; padding: 2px 8px 16px; }
 .toc-list { list-style: none; margin: 0; padding: 0; }

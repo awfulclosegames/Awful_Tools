@@ -24,14 +24,14 @@ const pass = (name) => {
   console.log(`PASS  ${name}`);
 };
 
-async function newPage(query = "") {
+async function newPage(query = "", waitSel = "#preview") {
   const ctx = await browser.newContext({ viewport: { width: 1280, height: 800 } });
   const page = await ctx.newPage();
   const errors = [];
   page.on("console", (m) => m.type() === "error" && errors.push(m.text()));
   page.on("pageerror", (e) => errors.push(String(e)));
   await page.goto(BASE + query, { waitUntil: "networkidle" });
-  await page.waitForSelector("#preview");
+  await page.waitForSelector(waitSel);
   return { ctx, page, errors };
 }
 
@@ -743,7 +743,7 @@ const btnActive = (page, title) =>
   await ctx.close();
 }
 
-// ---- 9. Context menu (reload / copy / paste / select all) ----
+// ---- 9. Context menu (reload / save as / copy / paste / select all) ----
 {
   // ?reload=1 gives the document a path and wires a fake disk (the tauri-core
   // mock serves read_file from window.__MOCK_DISK__), so reload-from-disk is
@@ -758,10 +758,10 @@ const btnActive = (page, title) =>
   if (!(await menu.isVisible())) fail("9a context menu visible", "#ctxmenu did not open");
   else {
     const labels = await page.locator("#ctxmenu .ctx-item").allInnerTexts();
-    const want = ["Reload from disk", "Copy", "Paste", "Select all"];
+    const want = ["Reload from disk", "Save As…", "Copy", "Paste", "Select all"];
     if (JSON.stringify(labels) !== JSON.stringify(want))
       fail("9a menu items", `got [${labels}]`);
-    else pass("9a context menu opens on right-click with reload/copy/paste/select all");
+    else pass("9a context menu opens on right-click with reload/save as/copy/paste/select all");
   }
 
   // Escape closes it.
@@ -790,6 +790,90 @@ const btnActive = (page, title) =>
   await page.keyboard.press("Escape");
   if (dis.some(Boolean)) fail("9d items enabled", `disabled flags ${dis}`);
   else pass("9d items enabled when file path exists");
+
+  // 9e: right-clicks in the rendered pane pass through to the native menu
+  // (the only way to reach the spellchecker's suggestions), so the custom
+  // menu must NOT open there.
+  await page.click('button[title="Rendered view"]');
+  await page.locator("#preview p").first().click({ button: "right" });
+  await page.waitForTimeout(100);
+  if (await menu.isVisible()) fail("9e native menu in rendered pane", "#ctxmenu opened over #preview");
+  else pass("9e rendered-pane right-click leaves the native menu to the browser");
+
+  // 9f: the toolbar reload button does the same job as the menu item.
+  await page.click('button[title="Split view"]');
+  await page.locator("#raw").click();
+  await page.keyboard.type(" edited");
+  await page.click('button[title="Reload from disk"]');
+  await page.waitForTimeout(300);
+  const re = await state(page);
+  if (re.raw !== "reloaded from disk") fail("9f toolbar reload", `raw = ${JSON.stringify(re.raw)}`);
+  else if (re.dirty) fail("9f toolbar reload dirty", "still dirty after reload");
+  else pass("9f toolbar reload-from-disk button works");
+
+  // 9g: without a file path the toolbar button is disabled.
+  {
+    const { ctx, page: plain } = await newPage();
+    const b = plain.locator('button[title="Reload from disk"]');
+    if (!(await b.isDisabled())) fail("9g reload disabled", "toolbar button enabled without a file path");
+    else pass("9g reload-from-disk disabled for unsaved documents");
+    await ctx.close();
+  }
+
+  // 9h: a cancelled Save As… writes nothing and leaves the document dirty.
+  {
+    const { ctx, page: plain } = await newPage();
+    await plain.locator("#raw").click();
+    await plain.keyboard.type(" edit");
+    await plain.locator("#raw").click({ button: "right" });
+    await plain.locator("#ctxmenu .ctx-item", { hasText: "Save As…" }).click();
+    await plain.waitForTimeout(200); // dialog mock returns null (cancelled)
+    const writes = await plain.evaluate(() => (window.__MOCK_INVOKES__ || []).filter((c) => c.cmd === "write_file"));
+    const s = await state(plain);
+    if (writes.length) fail("9h cancelled save-as", `write_file ran: ${JSON.stringify(writes)}`);
+    else if (!s.dirty) fail("9h still dirty", "document not dirty after cancelled save-as");
+    else pass("9h cancelled Save As… writes nothing and keeps the doc dirty");
+    await ctx.close();
+  }
+
+  // 9i: Save As… writes to the picked path, updates the status bar and
+  // enables reload-from-disk (the document now has a path).
+  {
+    const { ctx, page: plain, errors } = await newPage();
+    await plain.evaluate(() => { window.__MOCK_SAVE_PATH__ = "C:\\fake\\as.md"; });
+    await plain.locator("#raw").click();
+    await plain.keyboard.type(" edit");
+    await plain.locator("#raw").click({ button: "right" });
+    await plain.locator("#ctxmenu .ctx-item", { hasText: "Save As…" }).click();
+    await plain.waitForTimeout(300);
+    const writes = await plain.evaluate(() => (window.__MOCK_INVOKES__ || []).filter((c) => c.cmd === "write_file"));
+    const s = await state(plain);
+    const sbPath = await plain.locator("#sbpath").innerText();
+    const reDisabled = await plain.locator('button[title="Reload from disk"]').isDisabled();
+    if (writes.length !== 1 || writes[0].args.path !== "C:\\fake\\as.md")
+      fail("9i save-as path", `writes = ${JSON.stringify(writes)}`);
+    else if (!/as\.md/.test(sbPath)) fail("9i status bar", `sbpath = ${JSON.stringify(sbPath)}`);
+    else if (reDisabled) fail("9i reload enabled", "toolbar reload still disabled after save-as");
+    else if (s.dirty) fail("9i saved", "still dirty after save-as");
+    else pass("9i Save As… writes to the picked path, updates status bar, enables reload");
+    if (errors.length) console.log(`      (9i console errors: ${errors.join(" | ")})`);
+    await ctx.close();
+  }
+
+  // 9j: Ctrl+Shift+S is the keyboard Save As…
+  {
+    const { ctx, page: plain } = await newPage();
+    await plain.evaluate(() => { window.__MOCK_SAVE_PATH__ = "C:\\fake\\kbd.md"; });
+    await plain.locator("#raw").click();
+    await plain.keyboard.type(" kbd");
+    await plain.keyboard.press("Control+Shift+s");
+    await plain.waitForTimeout(300);
+    const writes = await plain.evaluate(() => (window.__MOCK_INVOKES__ || []).filter((c) => c.cmd === "write_file"));
+    if (writes.length !== 1 || writes[0].args.path !== "C:\\fake\\kbd.md")
+      fail("9j Ctrl+Shift+S", `writes = ${JSON.stringify(writes)}`);
+    else pass("9j Ctrl+Shift+S triggers Save As…");
+    await ctx.close();
+  }
 }
 
 // ---- 10. Tables: Tab between cells, round-trips keep the table -------------
@@ -838,6 +922,219 @@ const btnActive = (page, title) =>
   else if (!/\|\s*---/.test(s.raw) || !s.raw.includes("apple") || !s.raw.includes("zz"))
     fail("10c table survives blur sync", `raw=${JSON.stringify(s.raw)}`);
   else pass("10c table survives the blur round-trip (GFM source, rendered HTML)");
+
+  await ctx.close();
+}
+
+// ---- 11. Toolbar overflow: authoring area collapses into a Format dropdown ----
+{
+  const { ctx, page, errors } = await newPage();
+
+  // 11a: narrow window — the bold→table area disappears behind the Format
+  // button instead of being clipped off the left edge.
+  await page.setViewportSize({ width: 560, height: 800 });
+  await page.waitForTimeout(150);
+  const fmtBtn = page.locator("#btnFormat");
+  if (await page.isVisible("#fmtArea"))
+    fail("11a narrow collapse", "#fmtArea still inline at 560px");
+  else if (!(await fmtBtn.isVisible()))
+    fail("11a narrow collapse", "#btnFormat not visible when collapsed");
+  else pass("11a narrow window collapses the authoring area behind Format");
+
+  // 11b: the dropdown lists every authoring button and closes after a pick.
+  await fmtBtn.click();
+  await page.waitForTimeout(50);
+  const panelBtns = await page.locator("#fmtArea button").count();
+  if (panelBtns !== 17) fail("11b dropdown contents", `expected 17 buttons, got ${panelBtns}`);
+  else {
+    // Bold from the dropdown still wraps typed text (caret kept via mousedown).
+    // Clicking the preview closed the panel (click-away), so reopen it first.
+    await caretAtEndOfLine(page, "plain words");
+    await fmtBtn.click(); // reopen the panel
+    await page.locator('#fmtArea button[title="Bold (Ctrl+B)"]').click();
+    await page.keyboard.type("hi");
+    await page.waitForTimeout(450);
+    const s = await state(page);
+    if (await page.isVisible("#fmtArea"))
+      fail("11b panel closes on pick", "#fmtArea panel still open after clicking Bold");
+    else if (!/<strong>hi<\/strong>/.test(s.html))
+      fail("11b bold via dropdown", `${dump(s)}\n      errors: ${errors.join(" | ")}`);
+    else pass("11b dropdown lists all 17 buttons; picking one runs it and closes");
+  }
+
+  // 11c: Escape closes the panel without acting.
+  await fmtBtn.click();
+  await page.keyboard.press("Escape");
+  await page.waitForTimeout(50);
+  if (await page.isVisible("#fmtArea")) fail("11c escape closes panel", "#fmtArea still open");
+  else pass("11c Escape closes the Format dropdown");
+
+  // 11d: widening the window restores the inline buttons.
+  await page.setViewportSize({ width: 1400, height: 800 });
+  await page.waitForTimeout(150);
+  if (!(await page.isVisible("#fmtArea")))
+    fail("11d restore inline", "#fmtArea still hidden at 1400px");
+  else if (await fmtBtn.isVisible())
+    fail("11d restore inline", "#btnFormat still visible at 1400px");
+  else pass("11d widening the window restores the inline authoring area");
+
+  await ctx.close();
+}
+
+// ---- 12. Home window: context menu on recent items ----
+{
+  const { ctx, page, errors } = await newPage("?home=1", ".recent-item");
+  const menu = page.locator("#ctxmenu");
+
+  // 12a: seeded recents render; right-click opens the Open/Remove menu.
+  const items = page.locator(".recent-item");
+  if ((await items.count()) !== 2) fail("12a seeded recents", `count = ${await items.count()}`);
+  else {
+    await items.first().click({ button: "right" });
+    if (!(await menu.isVisible())) fail("12a menu visible", "#ctxmenu did not open on a recent item");
+    else {
+      const labels = await page.locator("#ctxmenu .ctx-item").allInnerTexts();
+      const want = ["Open", "Remove from recents"];
+      if (JSON.stringify(labels) !== JSON.stringify(want)) fail("12a menu items", `got [${labels}]`);
+      else pass("12a right-click on a recent opens Open / Remove from recents");
+    }
+  }
+
+  // 12b: Remove from recents drops the entry from the list and the store.
+  await page.locator("#ctxmenu .ctx-item", { hasText: "Remove from recents" }).click();
+  await page.waitForTimeout(100);
+  const left = await page.locator(".recent-item .ri-name").allInnerTexts();
+  const store = await page.evaluate(() => JSON.parse(localStorage.getItem("dm-recent") || "[]"));
+  if (left.length !== 1 || left[0] !== "beta.md" || store.length !== 1)
+    fail("12b remove", `items=${JSON.stringify(left)} store=${JSON.stringify(store)}`);
+  else pass("12b Remove from recents drops the entry and re-renders the list");
+
+  // 12c: Open invokes open_document with the entry's path.
+  await page.locator(".recent-item").first().click({ button: "right" });
+  await page.locator("#ctxmenu .ctx-item", { hasText: "Open" }).click();
+  await page.waitForTimeout(200);
+  const opens = await page.evaluate(() => (window.__MOCK_INVOKES__ || []).filter((c) => c.cmd === "open_document"));
+  if (opens.length !== 1 || opens[0].args.path !== "C:\\fake\\beta.md")
+    fail("12c open", `opens = ${JSON.stringify(opens)}\n      errors: ${errors.join(" | ")}`);
+  else pass("12c Open invokes open_document with the recent's path");
+
+  await ctx.close();
+}
+
+// ---- 13. Regression: clicking into the preview and away must not dirty ----
+{
+  const { ctx, page, errors } = await newPage("?roundtrip=1");
+  const err = () => (errors.length ? `\n      errors: ${errors.join(" | ")}` : "");
+
+  // 13a: focus the preview, click a neutral toolbar spot, change nothing.
+  // The turndown round-trip normalizes "* bullet" -> "-   item" and
+  // "---" -> "* * *", so an unconditional blur sync used to flip the doc
+  // dirty (and rewrite the source pane) with zero edits.
+  const s0 = await state(page);
+  if (s0.dirty) fail("13a setup", `doc starts dirty${err()}`);
+  else {
+    await page.locator("#preview p", { hasText: "tail paragraph" }).first().click({ position: { x: 5, y: 5 } });
+    await page.waitForTimeout(50);
+    await page.locator(".tb-file").click();
+    await page.waitForTimeout(400);
+    const s1 = await state(page);
+    if (s1.dirty) fail("13a false dirty", `clicking preview + toolbar dirtied the doc\n      raw=${JSON.stringify(s1.raw)}${err()}`);
+    else if (s1.raw !== s0.raw)
+      fail("13a source rewritten", `raw changed without edits\n      before=${JSON.stringify(s0.raw)}\n      after=${JSON.stringify(s1.raw)}${err()}`);
+    else pass("13a clicking into the preview and away leaves the doc clean and untouched");
+  }
+
+  // 13b: a real edit still syncs on blur and dirties the doc.
+  await caretAtEndOfLine(page, "tail paragraph");
+  await page.keyboard.type("!");
+  await page.locator(".tb-file").click(); // blur flushes the pending sync
+  await page.waitForTimeout(400);
+  const s2 = await state(page);
+  if (!s2.dirty) fail("13b edit ignored", `typing then blurring stayed clean${err()}`);
+  else if (!s2.raw.includes("tail paragraph!"))
+    fail("13b edit not synced", `raw=${JSON.stringify(s2.raw)}${err()}`);
+  else pass("13b typing in the preview still syncs on blur and marks the doc dirty");
+
+  await ctx.close();
+}
+
+// ---- 14. Outline pane resize handle ----
+{
+  const { ctx, page, errors } = await newPage("?toc=1");
+  const err = () => (errors.length ? `\n      errors: ${errors.join(" | ")}` : "");
+  await page.click('button[title="Rendered view"]');
+  await page.waitForTimeout(100);
+
+  const panesBox = await page.locator("#panes").boundingBox();
+  const panesX = panesBox.x;
+  const tocWidth = () =>
+    page.locator("#toc").evaluate((el) => el.getBoundingClientRect().width);
+  // Drag the outline handle so its left edge lands at the given x within #panes.
+  const dragTo = async (x) => {
+    const box = await page.locator("#tocDivider").boundingBox();
+    const y = box.y + box.height / 2;
+    await page.mouse.move(box.x + box.width / 2, y);
+    await page.mouse.down();
+    await page.mouse.move(x, y, { steps: 8 });
+    await page.mouse.up();
+    await page.waitForTimeout(50);
+  };
+  const near = (a, b, tol = 3) => Math.abs(a - b) <= tol;
+
+  // 14a: the handle only shows in Rendered view with the outline visible.
+  const handleRendered = await page.isVisible("#tocDivider");
+  await page.click('button[title="Split view"]');
+  await page.waitForTimeout(50);
+  const handleSplitHidden = !(await page.isVisible("#tocDivider"));
+  await page.click('button[title="Raw view"]');
+  await page.waitForTimeout(50);
+  const handleRawHidden = !(await page.isVisible("#tocDivider"));
+  await page.click('button[title="Rendered view"]');
+  await page.waitForTimeout(100);
+  if (handleRendered && handleSplitHidden && handleRawHidden)
+    pass("14a outline handle only visible in Rendered view with the outline shown");
+  else
+    fail("14a outline handle visibility",
+      `rendered=${handleRendered} splitHidden=${handleSplitHidden} rawHidden=${handleRawHidden}${err()}`);
+
+  // 14b: dragging widens and narrows the pane from its 220px default.
+  const w0 = await tocWidth();
+  await dragTo(panesX + w0 + 120);
+  const w1 = await tocWidth();
+  await dragTo(panesX + w0);
+  const w2 = await tocWidth();
+  if (!near(w0, 220) || !near(w1, w0 + 120) || !near(w2, w0))
+    fail("14b outline resize by drag",
+      `w0=${w0} w1=${w1} w2=${w2}${err()}`);
+  else
+    pass("14b dragging the outline handle resizes the pane");
+
+  // 14c: the drag clamps to the min/max bounds.
+  await dragTo(panesX - 200); // far left of the panes
+  const wMin = await tocWidth();
+  await dragTo(panesX + panesBox.width + 200); // far right
+  const wMax = await tocWidth();
+  const maxAllowed = Math.min(600, panesBox.width * 0.5);
+  if (!near(wMin, 150) || !near(wMax, maxAllowed))
+    fail("14c outline resize clamping",
+      `wMin=${wMin} wMax=${wMax} maxAllowed=${maxAllowed}${err()}`);
+  else
+    pass("14c outline resize clamps to 150px min and max bounds");
+
+  // 14d: the chosen width survives a window reload.
+  await dragTo(panesX + 320);
+  const wSaved = await tocWidth();
+  if (!near(wSaved, 320)) fail("14d setup", `width before reload = ${wSaved}${err()}`);
+  else {
+    await page.reload();
+    await page.waitForSelector("#tocDivider");
+    await page.waitForTimeout(150);
+    const wReload = await tocWidth();
+    if (!near(wReload, 320))
+      fail("14d width persistence", `width after reload = ${wReload}${err()}`);
+    else
+      pass("14d outline width persists across reloads");
+  }
 
   await ctx.close();
 }

@@ -7,8 +7,9 @@ import { renderMarkdown, htmlToMarkdown } from "./markdown.js";
 import * as F from "./format.js";
 import * as W from "./wysiwyg.js";
 import {
-  MD_FILTERS, addRecent, applyTheme, enableFileDrop, initialTheme, initialTocVisible, initialViewMode,
-  saveTocVisible, saveViewMode, toast,
+  MD_FILTERS, TOC_MIN_PX, TOC_MAX_PX, addRecent, applyTheme, enableFileDrop, initialTheme,
+  initialTocVisible, initialTocWidth, initialViewMode,
+  openContextMenu, saveTocVisible, saveTocWidth, saveViewMode, toast,
 } from "./shared.js";
 
 const win = getCurrentWindow();
@@ -39,6 +40,15 @@ export async function initDoc(root, doc) {
   let currentContent = doc.content ?? "";
   let dirty = false;
   let forceClose = false;
+  // True once the preview DOM has been edited since the last render/sync.
+  // Clicking into the preview and away without editing must not dirty the
+  // document: the markdown->HTML->markdown round-trip isn't byte-identical
+  // (bullets, rules, emphasis markers get normalized), so serializing an
+  // untouched DOM on blur would flip dirty with zero edits. Every path that
+  // edits the DOM fires "input" (typing, paste, spellcheck suggestions,
+  // undo) or syncs immediately (WYSIWYG ops, Enter/Tab handlers, checkbox
+  // toggles); this flag tracks exactly those.
+  let previewEdited = false;
 
   // ---- Load from disk if we have a path ----
   if (filePath) {
@@ -60,6 +70,7 @@ export async function initDoc(root, doc) {
         <div class="pane-label">Outline</div>
         <div class="toc-scroll"><ul class="toc-list" id="tocList"></ul></div>
       </nav>
+      <div class="divider toc-divider" id="tocDivider"></div>
       <section class="pane raw">
         <div class="pane-label">Source</div>
         <textarea id="raw" spellcheck="false" wrap="soft"></textarea>
@@ -196,6 +207,7 @@ export async function initDoc(root, doc) {
       else cb.removeAttribute("checked");
       // Directly sync: convert preview DOM to markdown and update raw pane.
       currentContent = htmlToMarkdown(preview);
+      previewEdited = false;
       raw.value = currentContent;
       onDirtyChange();
       updateStatus();
@@ -286,21 +298,103 @@ export async function initDoc(root, doc) {
   btnNew.addEventListener("click", () =>
     invoke("open_unsaved_document", { name: "Untitled.md", content: "" }).catch((e) => toast(String(e), "error"))
   );
+  // Reload from disk — also reachable from the source pane's context menu.
+  // Disabled for unsaved documents (no path yet), matching the menu item.
+  const btnReload = makeButton("Reload from disk", ICONS.refresh);
+  btnReload.disabled = !filePath;
+  btnReload.addEventListener("click", () => reloadFromDisk());
   const btnSave = makeButton("Save (Ctrl+S)", ICONS.save, { cls: "primary" });
   btnSave.addEventListener("click", () => saveDoc());
 
   const spacer = document.createElement("div");
   spacer.className = "tb-spacer";
 
+  // The authoring buttons (bold → table) live in one flex area so they can be
+  // collapsed into a "Format" dropdown when the window is too narrow to fit
+  // them inline (syncToolbarOverflow below). Buttons keep their handlers and
+  // fmtState references when the area changes position.
+  const fmtArea = document.createElement("div");
+  fmtArea.id = "fmtArea";
+  fmtArea.className = "tb-fmt-area";
+  fmtArea.append(...fmtButtons, sep(), ...headingButtons, sep(), ...blockButtons);
+
+  const btnFormat = makeButton("Show formatting tools", "Format ▾");
+  btnFormat.id = "btnFormat";
+  keepCaret(btnFormat); // don't steal the caret from the editor when toggling
+
   toolbar.append(
-    fileLabel, sep(),
-    ...fmtButtons, sep(),
-    ...headingButtons, sep(),
-    ...blockButtons, sep(),
+    fileLabel, sep(), fmtArea, btnFormat, sep(),
     viewBtns.raw, viewBtns.split, viewBtns.rendered, btnToc,
-    spacer, btnOpen, btnNew, btnSave, btnTheme
+    spacer, btnOpen, btnNew, btnReload, btnSave, btnTheme
   );
   setViewMode(initialViewMode());
+
+  // ---- Toolbar overflow: collapse the authoring area when it doesn't fit ----
+  // Measured against the toolbar's live width; the spacer counts at its
+  // min-width since it's what shrinks first. fmtNatural remembers the inline
+  // width of the authoring area so the "expand again" check still works while
+  // it is display:none.
+  let fmtNatural = 0;
+  function syncToolbarOverflow() {
+    const collapsed = toolbar.classList.contains("collapsed");
+    if (!collapsed) fmtNatural = fmtArea.offsetWidth || fmtNatural;
+    const cs = getComputedStyle(toolbar);
+    const gap = parseFloat(cs.columnGap) || 6;
+    const pad = parseFloat(cs.paddingLeft) + parseFloat(cs.paddingRight);
+    let w = pad;
+    let items = 0;
+    for (const el of toolbar.children) {
+      if (el === btnFormat) continue; // hidden while expanded
+      if (el === fmtArea) { w += fmtNatural; items++; continue; }
+      w += el.classList.contains("tb-spacer") ? 8 : el.offsetWidth;
+      items++;
+    }
+    w += gap * Math.max(0, items - 1);
+    const avail = toolbar.clientWidth;
+    // One threshold for both directions: collapse when the inline layout
+    // overflows, expand when it fits again. No flapping — the collapsed
+    // layout is strictly narrower than the expanded one.
+    if (!collapsed && w > avail) { toolbar.classList.add("collapsed"); closeFmtPanel(); }
+    else if (collapsed && w <= avail) toolbar.classList.remove("collapsed");
+  }
+
+  // The dropdown itself is the same element, repositioned as a fixed panel
+  // (styles.css). Opened under the toolbar, closed like the context menu.
+  const fmtCloseOnKey = (e) => { if (e.key === "Escape") closeFmtPanel(); };
+  const fmtCloseOnAway = (e) => {
+    if (!fmtArea.contains(e.target) && !btnFormat.contains(e.target)) closeFmtPanel();
+  };
+  const fmtCloseOnResize = () => closeFmtPanel();
+
+  function openFmtPanel() {
+    if (toolbar.classList.contains("fmt-open")) return;
+    toolbar.classList.add("fmt-open");
+    fmtArea.style.top = `${toolbar.getBoundingClientRect().bottom + 4}px`;
+    fmtArea.style.left = "12px";
+    window.addEventListener("keydown", fmtCloseOnKey, true);
+    document.addEventListener("pointerdown", fmtCloseOnAway, true);
+    window.addEventListener("resize", fmtCloseOnResize);
+  }
+
+  function closeFmtPanel() {
+    if (!toolbar.classList.contains("fmt-open")) return;
+    toolbar.classList.remove("fmt-open");
+    window.removeEventListener("keydown", fmtCloseOnKey, true);
+    document.removeEventListener("pointerdown", fmtCloseOnAway, true);
+    window.removeEventListener("resize", fmtCloseOnResize);
+  }
+
+  btnFormat.addEventListener("click", () => {
+    if (toolbar.classList.contains("fmt-open")) closeFmtPanel();
+    else openFmtPanel();
+  });
+  // Picking a button acts like a menu item: run it, then close the panel.
+  fmtArea.addEventListener("click", (e) => {
+    if (e.target.closest("button")) closeFmtPanel();
+  });
+
+  new ResizeObserver(syncToolbarOverflow).observe(toolbar);
+  syncToolbarOverflow();
 
   // ---- Live sync: raw -> preview (debounced), preview -> raw (turndown) ----
   let renderTimer = null;
@@ -316,6 +410,7 @@ export async function initDoc(root, doc) {
       : 0;
     preview.innerHTML = renderMarkdown(currentContent);
     noSpell();
+    previewEdited = false; // the DOM is canonical for currentContent again
     cont.scrollTop = pct * (cont.scrollHeight - cont.clientHeight);
     buildToc();
   }
@@ -328,9 +423,11 @@ export async function initDoc(root, doc) {
     scheduleRender();
   });
   preview.addEventListener("input", () => {
+    previewEdited = true; // set synchronously: a blur may arrive before the debounce fires
     clearTimeout(downTimer);
     downTimer = setTimeout(() => {
       currentContent = htmlToMarkdown(preview);
+      previewEdited = false;
       if (document.activeElement !== raw) raw.value = currentContent;
       onDirtyChange();
       updateStatus();
@@ -354,14 +451,18 @@ export async function initDoc(root, doc) {
   function syncPreview() {
     clearTimeout(downTimer);
     currentContent = htmlToMarkdown(preview);
+    previewEdited = false;
     if (document.activeElement !== raw) raw.value = currentContent;
     onDirtyChange();
     updateStatus();
     buildToc();
   }
-  // Flush any pending preview->source conversion, then re-render (normalizes HTML).
+  // Flush any pending preview->source conversion, then re-render (normalizes
+  // HTML). The sync only runs when the DOM was actually edited: serializing an
+  // untouched DOM would apply turndown's normalizations (* bullet -> "-   item",
+  // --- -> "* * *") and dirty the document with zero edits.
   preview.addEventListener("blur", () => {
-    syncPreview();
+    if (previewEdited) syncPreview();
     renderPreview();
   });
 
@@ -405,6 +506,7 @@ export async function initDoc(root, doc) {
       if (!p) return;
       filePath = p;
       fileName = p.split(/[\\/]/).pop();
+      btnReload.disabled = false; // the document now has a path; reload is reachable
     }
     try {
       await invoke("write_file", { path: filePath, content: currentContent });
@@ -417,23 +519,10 @@ export async function initDoc(root, doc) {
     }
   }
 
-  // ---- Context menu (right-click): reload / copy / paste / select all ----
-  let ctxMenu = null;
-  let ctxPane = "raw"; // which pane the right-click landed in ("raw" | "preview")
-
-  const ctxCloseOnKey = (e) => { if (e.key === "Escape") closeCtxMenu(); };
-  const ctxCloseOnAway = (e) => { if (ctxMenu && !ctxMenu.contains(e.target)) closeCtxMenu(); };
-  const ctxCloseOnScroll = () => closeCtxMenu();
-
-  function closeCtxMenu() {
-    if (!ctxMenu) return;
-    ctxMenu.remove();
-    ctxMenu = null;
-    window.removeEventListener("keydown", ctxCloseOnKey, true);
-    document.removeEventListener("pointerdown", ctxCloseOnAway, true);
-    window.removeEventListener("scroll", ctxCloseOnScroll, true);
-  }
-
+  // ---- Context menu (right-click in the source pane): reload / save as / copy / paste ----
+  // The menu mechanics live in shared.js (openContextMenu); the rendered pane
+  // passes right-clicks to the native menu so the spellchecker's suggestions
+  // stay reachable.
   // Replace the buffer with whatever is on disk right now, discarding local
   // changes. The menu item is disabled for unsaved documents (no path yet).
   async function reloadFromDisk() {
@@ -463,68 +552,37 @@ export async function initDoc(root, doc) {
       return;
     }
     if (!text) return;
-    if (ctxPane === "preview") {
-      preview.focus();
-      document.execCommand("insertText", false, text); // the input event syncs the source
-    } else {
-      raw.focus();
-      raw.setRangeText(text, raw.selectionStart, raw.selectionEnd, "end");
-      currentContent = raw.value;
-      onDirtyChange();
-      updateStatus();
-      scheduleRender();
-    }
+    raw.focus();
+    raw.setRangeText(text, raw.selectionStart, raw.selectionEnd, "end");
+    currentContent = raw.value;
+    onDirtyChange();
+    updateStatus();
+    scheduleRender();
   }
 
   function ctxSelectAll() {
-    if (ctxPane === "preview") {
-      preview.focus();
-      const range = document.createRange();
-      range.selectNodeContents(preview);
-      const sel = window.getSelection();
-      sel.removeAllRanges();
-      sel.addRange(range);
-    } else {
-      raw.focus();
-      raw.select();
-    }
+    raw.focus();
+    raw.select();
   }
 
   function openCtxMenu(x, y) {
-    closeCtxMenu();
-    const items = [
+    openContextMenu(x, y, [
       { label: "Reload from disk", fn: reloadFromDisk, disabled: !filePath },
+      { label: "Save As…", fn: () => saveDoc(true) },
       { label: "Copy", fn: () => document.execCommand("copy") },
       { label: "Paste", fn: ctxPaste },
       { label: "Select all", fn: ctxSelectAll },
-    ];
-    const menu = document.createElement("div");
-    menu.id = "ctxmenu";
-    for (const it of items) {
-      const b = document.createElement("button");
-      b.type = "button";
-      b.className = it.disabled ? "ctx-item disabled" : "ctx-item";
-      b.textContent = it.label;
-      b.addEventListener("click", () => {
-        closeCtxMenu();
-        if (!it.disabled) it.fn();
-      });
-      menu.appendChild(b);
-    }
-    document.body.appendChild(menu);
-    ctxMenu = menu;
-    // Keep the menu fully inside the viewport.
-    const r = menu.getBoundingClientRect();
-    menu.style.left = `${Math.max(4, Math.min(x, window.innerWidth - r.width - 4))}px`;
-    menu.style.top = `${Math.max(4, Math.min(y, window.innerHeight - r.height - 4))}px`;
-    window.addEventListener("keydown", ctxCloseOnKey, true);
-    document.addEventListener("pointerdown", ctxCloseOnAway, true);
-    window.addEventListener("scroll", ctxCloseOnScroll, true);
+    ]);
   }
 
   root.addEventListener("contextmenu", (e) => {
+    // Right-clicks in the rendered pane go to the native menu: it's the only
+    // way to reach the spellchecker's correction suggestions (there is no JS
+    // API for them), and it still offers undo/cut/copy/paste/select all.
+    // Reload from disk lives in the toolbar for that pane. The custom menu
+    // serves the source pane, which has spellcheck off anyway.
+    if (preview.contains(e.target)) return;
     e.preventDefault();
-    ctxPane = preview.contains(e.target) ? "preview" : "raw";
     openCtxMenu(e.clientX, e.clientY);
   });
 
@@ -579,7 +637,7 @@ export async function initDoc(root, doc) {
   window.addEventListener("keydown", (e) => {
     if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "s") {
       e.preventDefault();
-      saveDoc(false);
+      saveDoc(e.shiftKey); // Ctrl+Shift+S is Save As…
     }
   });
 
@@ -655,6 +713,33 @@ export async function initDoc(root, doc) {
     };
     divider.addEventListener("pointermove", move);
     divider.addEventListener("pointerup", up);
+  });
+
+  // ---- Resizable outline pane (drag its right-edge handle) ----
+  const tocPane = root.querySelector("#toc");
+  const tocDivider = root.querySelector("#tocDivider");
+  let tocWidth = initialTocWidth();
+  tocPane.style.flex = `0 0 ${tocWidth}px`;
+  tocDivider.addEventListener("pointerdown", (e) => {
+    e.preventDefault();
+    tocDivider.classList.add("dragging");
+    tocDivider.setPointerCapture(e.pointerId);
+    const move = (ev) => {
+      const rect = panes.getBoundingClientRect();
+      tocWidth = Math.min(
+        Math.min(TOC_MAX_PX, rect.width * 0.5),
+        Math.max(TOC_MIN_PX, ev.clientX - rect.left)
+      );
+      tocPane.style.flex = `0 0 ${tocWidth}px`;
+    };
+    const up = () => {
+      tocDivider.classList.remove("dragging");
+      tocDivider.removeEventListener("pointermove", move);
+      tocDivider.removeEventListener("pointerup", up);
+      saveTocWidth(tocWidth);
+    };
+    tocDivider.addEventListener("pointermove", move);
+    tocDivider.addEventListener("pointerup", up);
   });
 
   // ---- Synced scrolling between panes (split mode) ----

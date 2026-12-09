@@ -104,10 +104,10 @@ src-tauri/target/release/bundle/nsis/   →  DoctorMarkdown_x.y.z_x64-setup.exe
 (Release binaries also land in `src-tauri/target/release/`.)
 
 The app identity is defined in `src-tauri/tauri.conf.json`:
-`productName: DoctorMarkdown`, `identifier: com.doctormarkdown.app`,
-`version: 0.1.0`. Bump the version in **both** `package.json` and
-`tauri.conf.json` (and `src-tauri/Cargo.toml`) when releasing. To target other
-packagers (e.g. `msi`, `dmg`, `deb`, `appimage`), add them to
+`productName: DoctorMarkdown`, `identifier: com.doctormarkdown.app`. Bump the
+version in **both** `package.json` and `tauri.conf.json` (and
+`src-tauri/Cargo.toml`) when releasing — and note it in `CHANGELOG.md`. To
+target other packagers (e.g. `msi`, `dmg`, `deb`, `appimage`), add them to
 `bundle.targets` or use the platform defaults.
 
 ---

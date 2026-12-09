@@ -15,11 +15,26 @@
       // ?toc=1 a tall, multi-level document (for the outline pane tests);
       // ?reload=1 a document WITH a path plus a fake disk (served by the
       // tauri-core mock from window.__MOCK_DISK__) for the reload tests;
-      // ?table=1 a GFM table (for the Tab-between-cells tests).
+      // ?table=1 a GFM table (for the Tab-between-cells tests);
+      // ?roundtrip=1 a document WITH a path whose markdown normalizes on the
+      // turndown round-trip (for the false-dirty regression tests);
+      // ?home=1 the HOME window (no __DOC__) with two seeded recents.
       const params = new URLSearchParams(location.search);
-      if (params.has("reload")) {
+      if (params.has("home")) {
+        localStorage.setItem("dm-recent", JSON.stringify([
+          { name: "alpha.md", path: "C:\\fake\\alpha.md" },
+          { name: "beta.md", path: "C:\\fake\\beta.md" },
+        ]));
+      } else if (params.has("reload")) {
         window.__MOCK_DISK__ = { "C:\\fake\\doc.md": "reloaded from disk" };
         window.__DOC__ = { name: "Fake.md", path: "C:\\fake\\doc.md", content: "start" };
+      } else if (params.has("roundtrip")) {
+        // Star bullets and a dash rule: both normalize on the turndown
+        // round-trip, so an unedited blur sync used to dirty the document.
+        window.__MOCK_DISK__ = {
+          "C:\\fake\\rt.md": "# Report\n\n* star bullet\n* another\n\n---\n\ntail paragraph\n",
+        };
+        window.__DOC__ = { name: "RT.md", path: "C:\\fake\\rt.md", content: "start" };
       } else {
       let content;
       if (params.has("empty")) content = "";

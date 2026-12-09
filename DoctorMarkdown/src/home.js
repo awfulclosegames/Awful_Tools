@@ -2,7 +2,10 @@
 import { invoke } from "@tauri-apps/api/core";
 import { open as dlgOpen } from "@tauri-apps/plugin-dialog";
 import { ICONS, makeButton } from "./icons.js";
-import { MD_FILTERS, addRecent, applyTheme, enableFileDrop, getRecents, initialTheme, toast } from "./shared.js";
+import {
+  MD_FILTERS, addRecent, applyTheme, enableFileDrop, getRecents, initialTheme,
+  openContextMenu, removeRecent, toast,
+} from "./shared.js";
 
 export function initHome(root) {
   // Theme: shared across windows via localStorage; defaults to the OS scheme.
@@ -88,10 +91,19 @@ function renderRecents(root) {
       <span class="ri-name"></span><span class="ri-path"></span>
     </div>`).join("");
   host.querySelectorAll(".recent-item").forEach((el, i) => {
-    el.querySelector(".ri-name").textContent = recents[i].name;
-    el.querySelector(".ri-path").textContent = recents[i].path;
-    el.addEventListener("click", () =>
-      invoke("open_document", { path: recents[i].path }).catch((e) => toast(String(e), "error"))
-    );
+    const r = recents[i];
+    el.querySelector(".ri-name").textContent = r.name;
+    el.querySelector(".ri-path").textContent = r.path;
+    const openIt = () =>
+      invoke("open_document", { path: r.path }).catch((e) => toast(String(e), "error"));
+    el.addEventListener("click", openIt);
+    // Right-click: open, or drop the entry from the recents list.
+    el.addEventListener("contextmenu", (e) => {
+      e.preventDefault();
+      openContextMenu(e.clientX, e.clientY, [
+        { label: "Open", fn: openIt },
+        { label: "Remove from recents", fn: () => { removeRecent(r.path); renderRecents(root); } },
+      ]);
+    });
   });
 }

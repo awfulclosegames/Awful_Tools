@@ -81,15 +81,20 @@ fn display_path(path: &str) -> String {
 /// Open any real files passed on the command line in new document windows.
 /// Windows hands us the file path this way when the user double-clicks a .md
 /// file associated with DoctorMarkdown (args[0] is the binary itself).
-fn open_files_from_args(app: &tauri::AppHandle, args: &[String]) {
+/// Returns the number of file arguments found, regardless of whether each
+/// window actually spawned.
+fn open_files_from_args(app: &tauri::AppHandle, args: &[String]) -> usize {
+    let mut found = 0;
     for arg in args.iter().skip(1) {
         if std::path::Path::new(arg).is_file() {
+            found += 1;
             let init = serde_json::json!({ "path": arg });
             if let Err(e) = spawn_doc_window(app, &init) {
                 eprintln!("could not open {arg}: {e}");
             }
         }
     }
+    found
 }
 
 const SAMPLE_MD: &str = r#"# DoctorMarkdown
@@ -125,15 +130,25 @@ pub fn run() {
     tauri::Builder::default()
         .manage(DocCounter(AtomicUsize::new(0)))
         .plugin(tauri_plugin_dialog::init())
-        // If the app is already running and the user double-clicks another .md
-        // file, Windows launches a second instance that immediately exits —
-        // this plugin forwards its arguments to the running instance instead.
+        // If the app is already running and the user launches it again —
+        // another .md file, or just double-clicking the exe — Windows starts
+        // a second instance that immediately exits; this plugin forwards its
+        // arguments to the running instance instead.
         .plugin(tauri_plugin_single_instance::init(|app, args, _extra| {
             let app = app.clone();
             // Window creation must not run inline on the main thread (see the
             // note on `open_document`), so hop to the async runtime first.
             tauri::async_runtime::spawn(async move {
-                open_files_from_args(&app, &args);
+                let files = open_files_from_args(&app, &args);
+                if files == 0 {
+                    // Bare relaunch (no file requested): open a blank
+                    // document, exactly like the toolbar's "New document"
+                    // button (which invokes open_unsaved_document).
+                    let init = serde_json::json!({ "name": "Untitled.md", "content": "" });
+                    if let Err(e) = spawn_doc_window(&app, &init) {
+                        eprintln!("could not open a new document: {e}");
+                    }
+                }
             });
         }))
         .invoke_handler(tauri::generate_handler![

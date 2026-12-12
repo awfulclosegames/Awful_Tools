@@ -1139,6 +1139,81 @@ const btnActive = (page, title) =>
   await ctx.close();
 }
 
+// ---- 15. Click in empty rendered space appends at the end of the content ----
+{
+  const { ctx, page, errors } = await newPage("?empty=1");
+  const err = () => (errors.length ? `\n      errors: ${errors.join(" | ")}` : "");
+
+  // 15a: blank doc in Rendered view — the whole scroll area below the (tiny)
+  // empty preview is dead space. Clicking it used to do nothing: no focus, no
+  // caret, typing went nowhere. Now the caret lands at the end of the content
+  // and typed input appends.
+  await page.click('button[title="Rendered view"]');
+  await page.waitForTimeout(50);
+  const box = await page.locator(".rendered-scroll").boundingBox();
+  await page.mouse.click(box.x + box.width / 2, box.y + box.height - 12);
+  await page.waitForTimeout(50);
+  const caretIn = await page.evaluate(() => {
+    const pv = document.querySelector("#preview");
+    const sel = window.getSelection();
+    return document.activeElement === pv &&
+      sel.rangeCount > 0 && pv.contains(sel.getRangeAt(0).startContainer);
+  });
+  const s0 = await state(page);
+  if (!caretIn) fail("15a caret placement", `active=${s0.active} sel=${s0.selInfo}${err()}`);
+  else if (s0.dirty) fail("15a click dirties doc", `doc dirty after an empty-space click${err()}`);
+  else {
+    await page.keyboard.type("hello");
+    await page.waitForTimeout(350); // let the 200ms preview->source debounce fire
+    const s1 = await state(page);
+    if (!s1.raw.includes("hello"))
+      fail("15a append", `typed text never reached the source\n      raw=${JSON.stringify(s1.raw)}${err()}`);
+    else if (!s1.dirty)
+      fail("15a append", `source updated but the doc is not dirty\n      raw=${JSON.stringify(s1.raw)}${err()}`);
+    else pass("15a clicking empty rendered space in a blank doc places the caret and typing appends");
+  }
+  await ctx.close();
+}
+
+{
+  const { ctx, page, errors } = await newPage();
+  const err = () => (errors.length ? `\n      errors: ${errors.join(" | ")}` : "");
+
+  // 15b: a doc with content ends well above the fold, so there is real dead
+  // space below the last line. Clicking it must put the caret at the END of
+  // the content (last block), not wherever the click landed — typing then
+  // appends to the final paragraph. (The harness doc has no path, so it
+  // starts dirty by design; the click must not CHANGE the doc state.)
+  await page.click('button[title="Rendered view"]');
+  await page.waitForTimeout(50);
+  const sBefore = await state(page);
+  const pt = await page.evaluate(() => {
+    const sc = document.querySelector(".rendered-scroll");
+    const md = document.querySelector("#preview");
+    const scR = sc.getBoundingClientRect();
+    const mdR = md.getBoundingClientRect();
+    // 30px below the preview's bottom edge, clamped inside the scroll area.
+    return { x: scR.x + scR.width / 2, y: Math.min(mdR.bottom + 30, scR.bottom - 8) };
+  });
+  await page.mouse.click(pt.x, pt.y);
+  await page.waitForTimeout(50);
+  const s0 = await state(page);
+  if (s0.raw !== sBefore.raw || s0.dirty !== sBefore.dirty)
+    fail("15b click changed the doc",
+      `empty-space click touched the doc\n      before raw=${JSON.stringify(sBefore.raw)} dirty=${sBefore.dirty}\n      after  raw=${JSON.stringify(s0.raw)} dirty=${s0.dirty} sel=${s0.selInfo}${err()}`);
+  else {
+    await page.keyboard.type(" appended");
+    await page.waitForTimeout(350);
+    const s1 = await state(page);
+    if (!s1.raw.includes("Numbered here appended"))
+      fail("15b append", `text did not append to the last block\n      raw=${JSON.stringify(s1.raw)}\n      sel=${s1.selInfo}${err()}`);
+    else if (s1.raw === s0.raw)
+      fail("15b append", `source unchanged after typing\n      raw=${JSON.stringify(s1.raw)}${err()}`);
+    else pass("15b clicking below the last line appends typed input to the end of the content");
+  }
+  await ctx.close();
+}
+
 await browser.close();
 console.log(`\n${passed} passed, ${failed} failed`);
 process.exit(failed ? 1 : 0);

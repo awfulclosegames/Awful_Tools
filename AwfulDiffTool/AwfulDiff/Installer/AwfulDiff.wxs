@@ -21,7 +21,7 @@
        - Version must be bumped in step with <Version> in ..\AwfulDiff.csproj for every
          release: RemoveExistingProducts only replaces an older install when the new
          MSI's version is strictly higher. -->
-  <Package Id="ActionLizard.AwfulDiff" Name="AwfulDiff" Manufacturer="ActionLizard" Version="1.0.3"
+  <Package Id="ActionLizard.AwfulDiff" Name="AwfulDiff" Manufacturer="ActionLizard" Version="1.1.0"
            UpgradeCode="EF079EA1-B4BA-4655-BA27-4D7B0A739D50">
     <!-- Embed the cabinet so the MSI is a single self-contained file. -->
     <MediaTemplate EmbedCab="yes" />

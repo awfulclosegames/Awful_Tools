@@ -784,10 +784,18 @@ public class FastDiffViewer : Control
         return result;
     }
 
-    /// <summary>
-    /// Draws one syntax span (a substring of a monospace line) at character column `col`
-    /// using the shared text cache.
-    /// </summary>
+    // ── Long-line chunking ──────────────────────────────────────────────────────
+    // The WPF text engine hard-wraps any FormattedText longer than ~9,600 characters
+    // (measured on .NET 9: the first wrapped line always holds exactly 9,600 chars,
+    // independent of font size or MaxTextWidth). This viewer draws every row at a
+    // fixed LineHeight, so wrapped text would stack the engine's wrapped lines on top
+    // of each other — a minified-JSON blob (a single 35K+ char line) renders as an
+    // illegible smear. Lines/spans longer than the cap are therefore drawn as a
+    // sequence of chunk-sized single-line FormattedText pieces placed at
+    // col * _charAdvance (exact for monospace, consistent with every other span
+    // computation here). The cap is half the engine limit for safety margin.
+    private const int FormattedTextChunkChars = 4800;
+
     /// <summary>
     /// Hex-view tone variants of a foreground brush, cached per brush instance. Brightening and
     /// dimming are pure luminance scales (toward white / toward black), so the result is correct
@@ -818,10 +826,38 @@ public class FastDiffViewer : Control
         return result;
     }
 
+    /// <summary>
+    /// Draws one syntax span (a substring of a monospace line) at character column `col`
+    /// using the shared text cache. Long spans are chunked — see FormattedTextChunkChars.
+    /// </summary>
     private void DrawSpan(DrawingContext dc, string text, int col, int length, Brush brush, double hTextX, double y)
     {
-        var ft = _textCache.GetOrCreate(text.Substring(col, length), brush, _contentTypeface!, _textFormatting, _theme.BaseFontSize * _fontScale);
-        dc.DrawText(ft, new Point(hTextX + col * _charAdvance, y + 2));
+        double fontSize = _theme.BaseFontSize * _fontScale;
+
+        // Fast path: the span fits in a single FormattedText.
+        if (length <= FormattedTextChunkChars)
+        {
+            var ft = _textCache.GetOrCreate(text.Substring(col, length), brush, _contentTypeface!, _textFormatting, fontSize);
+            dc.DrawText(ft, new Point(hTextX + col * _charAdvance, y + 2));
+            return;
+        }
+
+        // Long span (e.g. a minified-JSON string token): draw it as consecutive chunks so
+        // no FormattedText exceeds the engine's wrap cap — wrapped text would be drawn
+        // stacked at this row's fixed y. Identical chunks share cache entries.
+        int end = col + length;
+        for (int start = col; start < end; )
+        {
+            int take = Math.Min(FormattedTextChunkChars, end - start);
+            // Keep surrogate pairs intact across chunk boundaries: if the next chunk would
+            // start with a low surrogate, its high surrogate is this chunk's last char —
+            // move the boundary one char earlier so the pair travels together.
+            if (take > 1 && start + take < end && char.IsLowSurrogate(text[start + take]))
+                take--;
+            var ft = _textCache.GetOrCreate(text.Substring(start, take), brush, _contentTypeface!, _textFormatting, fontSize);
+            dc.DrawText(ft, new Point(hTextX + start * _charAdvance, y + 2));
+            start += take;
+        }
     }
 
     // ── Hex per-byte row helpers ─────────────────────────────────────────────────
@@ -879,10 +915,9 @@ public class FastDiffViewer : Control
                 _contentTypeface!,
                 fontSize,
                 GetHexBrightBrush(_theme.FgUnchanged),
-                96.0)
-            {
-                MaxTextWidth = 10000 // Same as LruFormattedTextCache — h-scroll behaviour unchanged
-            };
+                96.0);
+            // No MaxTextWidth: a finite cap would wrap the row into stacked lines drawn
+            // on top of each other (see LruFormattedTextCache).
 
             int n = text.Length;
             for (int c = 0; c < HexFormat.BytesPerLine;)
@@ -1639,7 +1674,7 @@ public class FastDiffViewer : Control
                     // below from the un-brightened base) read as clearly dimmer than their neighbours.
                     Brush displayFg = _isHexView ? GetHexBrightBrush(rowFg) : rowFg;
 
-                    FormattedText formatted;
+                    double rowFontSize = _theme.BaseFontSize * _fontScale;
                     if (perByteHex)
                     {
                         // Per-Byte hex Modified row: one FormattedText with the class colours
@@ -1647,23 +1682,59 @@ public class FastDiffViewer : Control
                         // baked in as colour runs. This replaces the base draw plus up to 64
                         // per-slot overlay/re-draws — each of which built its own FormattedText
                         // lookup and Substring — and keeps the row to a single DrawText.
-                        formatted = GetOrCreateHexPerByteRowText(
+                        // Hex rows are far below the engine's wrap cap, so no chunking needed.
+                        var hexRow = GetOrCreateHexPerByteRowText(
                             text, line.HexRemovedSlots, line.HexAddedSlots, line.HexModifiedSlots);
+
+                        // Track content width lazily during render — avoids measuring all lines upfront.
+                        // When a wider line is discovered, schedule a re-render so the h-scrollbar adjusts.
+                        if (hexRow.Width > _contentMaxWidth)
+                        {
+                            _contentMaxWidth = hexRow.Width;
+                            InvalidateVisual(); // h-scrollbar needs to grow
+                        }
+
+                        dc.DrawText(hexRow, new Point(hTextX, y + 2));
+                    }
+                    else if (text.Length <= FormattedTextChunkChars)
+                    {
+                        var formatted = _textCache.GetOrCreate(text, displayFg, _contentTypeface!, _textFormatting, rowFontSize);
+
+                        // Track content width lazily during render — avoids measuring all lines upfront.
+                        if (formatted.Width > _contentMaxWidth)
+                        {
+                            _contentMaxWidth = formatted.Width;
+                            InvalidateVisual(); // h-scrollbar needs to grow
+                        }
+
+                        dc.DrawText(formatted, new Point(hTextX, y + 2));
                     }
                     else
                     {
-                        formatted = _textCache.GetOrCreate(text, displayFg, _contentTypeface!, _textFormatting, _theme.BaseFontSize * _fontScale);
-                    }
+                        // Very long line (e.g. a minified-JSON blob): the engine wraps any
+                        // FormattedText beyond ~9,600 chars and each wrapped line would be drawn
+                        // stacked at this row's fixed y — illegible overlap. Draw the line as
+                        // consecutive chunk-sized pieces placed at col * _charAdvance. Width
+                        // tracking uses the same arithmetic as the syntax path so the h-scrollbar
+                        // extent stays correct even when the line is far wider than the viewport.
+                        double lineWidth = text.Length * _charAdvance;
+                        if (lineWidth > _contentMaxWidth)
+                        {
+                            _contentMaxWidth = lineWidth;
+                            InvalidateVisual(); // h-scrollbar needs to grow
+                        }
 
-                    // Track content width lazily during render — avoids measuring all lines upfront.
-                    // When a wider line is discovered, schedule a re-render so the h-scrollbar adjusts.
-                    if (formatted.Width > _contentMaxWidth)
-                    {
-                        _contentMaxWidth = formatted.Width;
-                        InvalidateVisual(); // h-scrollbar needs to grow
+                        for (int off = 0; off < text.Length; )
+                        {
+                            int take = Math.Min(FormattedTextChunkChars, text.Length - off);
+                            // Keep surrogate pairs intact across chunk boundaries (see DrawSpan).
+                            if (take > 1 && off + take < text.Length && char.IsLowSurrogate(text[off + take]))
+                                take--;
+                            var chunk = _textCache.GetOrCreate(text.Substring(off, take), displayFg, _contentTypeface!, _textFormatting, rowFontSize);
+                            dc.DrawText(chunk, new Point(hTextX + off * _charAdvance, y + 2));
+                            off += take;
+                        }
                     }
-
-                    dc.DrawText(formatted, new Point(hTextX, y + 2));
 
                     // ── Null-byte dimming (hex view) ───────────────────────────
                     // 0x00 bytes are re-drawn darker than every other value so runs of zeros
@@ -3368,7 +3439,11 @@ internal sealed class LruFormattedTextCache
             return node.Value!;
         }
 
-        // Miss: create new
+        // Miss: create new. MaxTextWidth must stay at its default (infinity): a finite
+        // value makes FormattedText WRAP the text into multiple lines, and every wrapped
+        // line is then drawn stacked at this one row's y (fixed LineHeight) — an illegible
+        // overlap for lines wider than the cap (e.g. minified JSON blobs). Horizontal
+        // scrolling handles wide lines; no cap is needed here.
         var ft = new FormattedText(
             text,
             System.Globalization.CultureInfo.InvariantCulture,
@@ -3377,10 +3452,7 @@ internal sealed class LruFormattedTextCache
             fontSize,
             foreground,
             96.0
-        )
-        {
-            MaxTextWidth = 10000 // Large enough for horizontal scrolling
-        };
+        );
 
         // Evict least-recently-used entries if at capacity — tail is O(1) via sentinel
         while (_cache.Count >= _maxEntries)

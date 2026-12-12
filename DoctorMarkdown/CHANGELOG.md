@@ -2,6 +2,17 @@
 
 All notable changes to DoctorMarkdown are documented in this file.
 
+## [0.3.1] - 2026-12-12
+
+### Fixed
+
+- **New document windows open in the foreground**: when DoctorMarkdown was
+  in the background (e.g. re-launching the app from a bare double-click, or
+  opening a `.md` file while another app has focus), Windows' foreground lock
+  rejected the activation and the new window landed behind whatever had
+  focus. New document windows now explicitly take foreground and keyboard
+  focus; the behaviour is unchanged when the app already has focus.
+
 ## [0.3.0] - 2026-12-09
 
 ### Added

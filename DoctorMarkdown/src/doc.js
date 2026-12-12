@@ -767,6 +767,26 @@ export async function initDoc(root, doc) {
   raw.addEventListener("scroll", () => { scrollSyncSource = "raw"; rafSync(); }, { passive: true });
   renderedScroll.addEventListener("scroll", () => { scrollSyncSource = "rendered"; rafSync(); }, { passive: true });
 
+  // ---- Click in empty rendered space: caret goes to the end of the content ----
+  // #preview is only as tall as its content, so clicks below the last line (or
+  // in the side gutters of a wide pane) land on .rendered-scroll, not on the
+  // contenteditable. Nothing would hold the caret there and typed input went
+  // nowhere. Treat such a click as "append at the end": focus the preview and
+  // collapse the selection to the end of its content. Clicks that land inside
+  // #preview (text, checkboxes) keep the browser's native caret behavior;
+  // right-clicks (the spellcheck menu) are left alone.
+  renderedScroll.addEventListener("pointerdown", (e) => {
+    if (e.button !== 0 || preview.contains(e.target)) return;
+    e.preventDefault(); // keep the mousedown default from stealing focus/caret
+    preview.focus();
+    const r = document.createRange();
+    r.selectNodeContents(preview);
+    r.collapse(false);
+    const sel = window.getSelection();
+    sel.removeAllRanges();
+    sel.addRange(r);
+  });
+
   // ---- Initial paint ----
   renderPreview();
   onDirtyChange();

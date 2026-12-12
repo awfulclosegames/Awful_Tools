@@ -58,13 +58,22 @@ fn spawn_doc_window(app: &tauri::AppHandle, init: &serde_json::Value) -> tauri::
         .unwrap_or("Document")
         .to_string();
 
-    WebviewWindowBuilder::new(app, &label, WebviewUrl::App("index.html".into()))
+    let window = WebviewWindowBuilder::new(app, &label, WebviewUrl::App("index.html".into()))
         .title(&title)
         .inner_size(1240.0, 800.0)
         .min_inner_size(680.0, 480.0)
         .center()
         .initialization_script(&script)
         .build()?;
+
+    // A freshly built window is shown but not necessarily activated: when the
+    // app is in the background (bare relaunch, opening a file while another
+    // app has focus), Windows' foreground lock rejects the activation and the
+    // new window lands behind whatever had focus. set_focus() falls back to a
+    // synthetic Alt press that steals foreground permission, so the document
+    // reliably comes to the front. It is a no-op when the window is already
+    // foreground — the common case when the app itself has focus.
+    window.set_focus()?;
 
     // Close the welcome window once a document has been opened.
     if let Some(home) = app.get_webview_window("main") {
